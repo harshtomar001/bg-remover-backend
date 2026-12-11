@@ -1,3 +1,5 @@
+import gc
+import logging
 from pathlib import Path
 
 import torch
@@ -5,6 +7,9 @@ from PIL import Image
 from torchvision import transforms
 from transformers import AutoModelForImageSegmentation
 
+from app.core.device import get_device_diagnostics, resolve_torch_device
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------
 # Configuration
@@ -14,8 +19,6 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 
 MODEL_DIR = BASE_DIR / "models" / "BiRefNet-DIS5K"
 
-DEVICE = torch.device("cpu")
-
 RESOLUTION = (1024, 1024)
 
 
@@ -23,6 +26,7 @@ class BiRefNetService:
 
     def __init__(self):
         self.model = None
+        self.device = torch.device("cpu")
 
         self.preprocess = transforms.Compose([
             transforms.Resize(RESOLUTION),
@@ -42,7 +46,9 @@ class BiRefNetService:
                 f"BiRefNet model directory not found: {MODEL_DIR}"
             )
 
-        print("Loading BiRefNet model...")
+        self.device = resolve_torch_device()
+        diagnostics = get_device_diagnostics(self.device)
+        logger.info("Loading BiRefNet model", extra=diagnostics)
 
         self.model = AutoModelForImageSegmentation.from_pretrained(
             str(MODEL_DIR),
@@ -50,10 +56,17 @@ class BiRefNetService:
             local_files_only=True,
         )
 
-        self.model.to(DEVICE)
+        self.model.to(self.device)
         self.model.eval()
 
-        print("BiRefNet model loaded successfully.")
+        logger.info("BiRefNet model loaded successfully", extra=diagnostics)
+
+    def unload_model(self) -> None:
+        if self.model is not None:
+            self.model = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def predict(self, image: Image.Image) -> Image.Image:
         if self.model is None:
@@ -69,7 +82,7 @@ class BiRefNetService:
 
         # Run model inference.
         with torch.inference_mode():
-            predictions = self.model(input_tensor.to(DEVICE))
+            predictions = self.model(input_tensor.to(self.device))
 
             mask = predictions[-1].sigmoid().cpu()
 

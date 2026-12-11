@@ -1,13 +1,19 @@
-import torch
+import gc
+import logging
 from pathlib import Path
+
+import torch
 from PIL import Image
 from transparent_background import Remover
 
+from app.core.device import get_device_diagnostics, resolve_torch_device
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 MODEL_CHECKPOINT = (
-        BASE_DIR / "models" / "InSPyReNet" / "ckpt_base.pth"
+    BASE_DIR / "models" / "InSPyReNet" / "ckpt_base.pth"
 )
 
 
@@ -18,7 +24,6 @@ class InSPyReNetService:
         self.device = "cpu"
 
     def load_model(self) -> None:
-
         if self.model is not None:
             return
 
@@ -27,14 +32,25 @@ class InSPyReNetService:
                 f"InSPyReNet checkpoint not found: {MODEL_CHECKPOINT}"
             )
 
+        resolved_device = resolve_torch_device()
+        self.device = "cuda:0" if resolved_device.type == "cuda" else "cpu"
+        diagnostics = get_device_diagnostics(resolved_device)
+        logger.info("Loading InSPyReNet model", extra=diagnostics)
+
         self.model = Remover(
             mode="base",
             device=self.device,
-            ckpt=str(MODEL_CHECKPOINT)
+            ckpt=str(MODEL_CHECKPOINT),
         )
 
-    def predict_mask(self, image: Image.Image) -> Image.Image:
+    def unload_model(self) -> None:
+        if self.model is not None:
+            self.model = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
+    def predict_mask(self, image: Image.Image) -> Image.Image:
         if self.model is None:
             raise RuntimeError(
                 "InSPyReNet model has not been loaded."
@@ -45,7 +61,7 @@ class InSPyReNetService:
         with torch.inference_mode():
             pred_map = self.model.process(
                 original,
-                type="map"
+                type="map",
             )
 
         mask = pred_map.convert("L")
@@ -53,7 +69,7 @@ class InSPyReNetService:
         if mask.size != original.size:
             mask = mask.resize(
                 original.size,
-                Image.Resampling.BILINEAR
+                Image.Resampling.BILINEAR,
             )
 
         return mask

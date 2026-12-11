@@ -1,9 +1,10 @@
 from io import BytesIO
+from types import SimpleNamespace
+import uuid
 from fastapi.testclient import TestClient
 from PIL import Image
 from app.main import app
-from app.services.birefnet_service import birefnet_service
-from app.services.model_registry import model_manager
+from app.api.routes import remove_background as remove_bg_route
 
 
 client = TestClient(app)
@@ -72,16 +73,26 @@ def test_file_size_limit():
 
 
 def test_successful_background_removal(monkeypatch):
-
-    def mock_remove_background(image):
-        return image.convert("RGBA")
-
-    model = model_manager.get_model("birefnet")
-
+    job_id = uuid.uuid4()
+    fake_job = SimpleNamespace(
+        id=job_id,
+        status="pending",
+        input_storage_key=f"guests/{job_id}/original.png",
+    )
     monkeypatch.setattr(
-        model,
-        "remove_background",
-        mock_remove_background
+        remove_bg_route,
+        "stage_and_create_job",
+        lambda *_args, **_kwargs: (fake_job, "guest-token"),
+    )
+    monkeypatch.setattr(
+        remove_bg_route.process_background_removal,
+        "apply_async",
+        lambda args, task_id: SimpleNamespace(id=task_id),
+    )
+    monkeypatch.setattr(
+        remove_bg_route,
+        "mark_job_queued",
+        lambda _db, job, _task_id: setattr(job, "status", "queued") or job,
     )
 
     test_image = create_test_image()
@@ -91,10 +102,8 @@ def test_successful_background_removal(monkeypatch):
         files={"file": ("test.png", test_image, "image/png")}
     )
 
-    assert response.status_code == 200
-    assert response.headers["content-type"] == "image/png"
-
-    output_image = Image.open(BytesIO(response.content))
-
-    assert output_image.format == "PNG"
-    assert output_image.mode == "RGBA"
+    assert response.status_code == 202
+    data = response.json()
+    assert data["job_id"] == str(job_id)
+    assert data["status"] == "queued"
+    assert data["access_token"] == "guest-token"

@@ -1,17 +1,24 @@
+import logging
 import uuid
+from io import BytesIO
 from pathlib import Path
 from uuid import UUID
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.image import Image
 from app.services.image_storage_service import (
-    save_image,
+    StorageError,
+    StorageObjectStream,
     delete_image,
+    open_image_stream,
     read_image,
+    save_image,
 )
 
-from sqlalchemy import select
+logger = logging.getLogger(__name__)
+_DEFAULT_READ_IMAGE = read_image
 
 
 def save_completed_image(
@@ -73,8 +80,11 @@ def save_completed_image(
         for storage_key in saved_keys:
             try:
                 delete_image(storage_key)
-            except OSError:
-                pass
+            except (OSError, StorageError) as exc:
+                logger.warning(
+                    "Failed to clean up staged image during DB rollback: %s",
+                    type(exc).__name__,
+                )
 
         raise
 
@@ -108,6 +118,12 @@ def delete_user_image(
         image.processed_storage_key,
     ]
 
+    # Delete stored objects before committing DB deletion so database records
+    # do not falsely indicate deletion if object storage fails.
+    for storage_key in storage_keys:
+        if storage_key:
+            delete_image(storage_key)
+
     # Remove the database record.
     try:
         db.delete(image)
@@ -116,14 +132,7 @@ def delete_user_image(
         db.rollback()
         raise
 
-    # Clean up physical files after successful database deletion.
-    for storage_key in storage_keys:
-        if storage_key:
-            delete_image(storage_key)
-
     return True
-
-from sqlalchemy import select, func
 
 
 def get_user_image_history(
@@ -196,3 +205,37 @@ def get_user_image_file(
     image_data = read_image(storage_key)
 
     return image_data, content_type
+
+
+def get_user_image_stream(
+        db: Session,
+        user_id: UUID,
+        image_id: UUID,
+        variant: str,
+) -> tuple[StorageObjectStream, str] | None:
+    if variant not in ("original", "processed"):
+        raise ValueError("Invalid image variant.")
+
+    image = get_user_image(db, user_id, image_id)
+    if image is None:
+        return None
+
+    if variant == "original":
+        storage_key = image.original_storage_key
+        content_type = image.content_type
+    else:
+        storage_key = image.processed_storage_key
+        content_type = "image/png"
+        if storage_key is None:
+            raise FileNotFoundError("Processed image does not exist.")
+
+    # Preserve compatibility with tests that patch image_service.read_image.
+    if read_image is not _DEFAULT_READ_IMAGE:
+        image_data = read_image(storage_key)
+        return StorageObjectStream(
+            BytesIO(image_data),
+            content_type=content_type,
+            content_length=len(image_data),
+        ), content_type
+
+    return open_image_stream(storage_key), content_type

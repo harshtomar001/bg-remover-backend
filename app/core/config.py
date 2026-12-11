@@ -1,6 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -27,7 +29,45 @@ class Settings(BaseSettings):
     FRONTEND_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     GOOGLE_CLIENT_ID: str | None = None
 
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_STORAGE_URI: str | None = None
+    TRUSTED_PROXY_IPS: str = ""
+
+    REDIS_HOST: str = "localhost"
+    REDIS_PORT: int = 6379
+    REDIS_PASSWORD: str | None = None
+    CELERY_BROKER_DB: int = 0
+    CELERY_RESULT_DB: int = 1
+    RATE_LIMIT_REDIS_DB: int = 2
+    CELERY_BROKER_URL: str | None = None
+    CELERY_RESULT_BACKEND: str | None = None
+    CELERY_TASK_DEFAULT_QUEUE: str = "bg_removal"
+    CELERY_TASK_TIME_LIMIT_SECONDS: int = 300
+    CELERY_TASK_SOFT_TIME_LIMIT_SECONDS: int = 240
+    CELERY_RESULT_EXPIRES_SECONDS: int = 3600
+    CELERY_WORKER_CONCURRENCY: int = 1
+    WORKER_PRELOAD_MODEL: bool = True
+    DEFAULT_REMOVAL_MODEL: Literal["inspyrenet", "birefnet", "birefnet_hr"] = "inspyrenet"
+    AI_DEVICE: Literal["auto", "cpu", "cuda"] = "auto"
+    GUEST_JOB_EXPIRE_MINUTES: int = 60
+    STALE_JOB_TIMEOUT_SECONDS: int = 600
+    STALE_JOB_RECOVERY_INTERVAL_SECONDS: int = 300
+    GUEST_CLEANUP_INTERVAL_SECONDS: int = 900
+    CELERY_BEAT_TIMEZONE: str = "UTC"
+
+    STORAGE_BACKEND: Literal["local", "s3"] = "local"
     STORAGE_ROOT: Path = BASE_DIR / "storage"
+    S3_BUCKET: str | None = None
+    S3_REGION: str = "us-east-1"
+    S3_ENDPOINT_URL: str | None = None
+    S3_ACCESS_KEY_ID: str | None = None
+    S3_SECRET_ACCESS_KEY: str | None = None
+    S3_SESSION_TOKEN: str | None = None
+    S3_PREFIX: str = ""
+    S3_ADDRESSING_STYLE: Literal["auto", "path", "virtual"] = "auto"
+    S3_CONNECT_TIMEOUT_SECONDS: float = 5.0
+    S3_READ_TIMEOUT_SECONDS: float = 30.0
+    S3_MAX_ATTEMPTS: int = 3
 
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
@@ -35,6 +75,33 @@ class Settings(BaseSettings):
         case_sensitive=True,
         extra="ignore"
     )
+
+    @model_validator(mode="after")
+    def validate_storage_settings(self) -> "Settings":
+        if self.S3_PREFIX:
+            normalized = self.S3_PREFIX.strip("/")
+            if ".." in normalized.split("/") or "\\" in self.S3_PREFIX:
+                raise ValueError("S3_PREFIX must not contain '..' or backslashes.")
+
+        if self.S3_ENDPOINT_URL is not None and self.S3_ENDPOINT_URL.strip():
+            endpoint = self.S3_ENDPOINT_URL.strip()
+            if not (endpoint.startswith("https://") or endpoint.startswith("http://")):
+                raise ValueError("S3_ENDPOINT_URL must start with 'http://' or 'https://'.")
+
+        has_access_key = bool(self.S3_ACCESS_KEY_ID and self.S3_ACCESS_KEY_ID.strip())
+        has_secret_key = bool(self.S3_SECRET_ACCESS_KEY and self.S3_SECRET_ACCESS_KEY.strip())
+        if has_access_key != has_secret_key:
+            raise ValueError(
+                "S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must both be set when using static credentials."
+            )
+
+        if self.STORAGE_BACKEND == "s3":
+            if not self.S3_BUCKET or not self.S3_BUCKET.strip():
+                raise ValueError("S3_BUCKET must be configured when STORAGE_BACKEND='s3'.")
+            if not self.S3_REGION or not self.S3_REGION.strip():
+                raise ValueError("S3_REGION must be configured when STORAGE_BACKEND='s3'.")
+
+        return self
 
     @property
     def DATABASE_URL(self) -> URL:
@@ -54,6 +121,22 @@ class Settings(BaseSettings):
     @property
     def COOKIE_SECURE(self) -> bool:
         return self.REFRESH_COOKIE_SECURE or self.ENVIRONMENT.lower() == "production"
+
+    def _build_redis_url(self, db: int) -> str:
+        auth = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
+        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{db}"
+
+    @property
+    def EFFECTIVE_CELERY_BROKER_URL(self) -> str:
+        return self.CELERY_BROKER_URL or self._build_redis_url(self.CELERY_BROKER_DB)
+
+    @property
+    def EFFECTIVE_CELERY_RESULT_BACKEND(self) -> str:
+        return self.CELERY_RESULT_BACKEND or self._build_redis_url(self.CELERY_RESULT_DB)
+
+    @property
+    def EFFECTIVE_RATE_LIMIT_STORAGE_URI(self) -> str:
+        return self.RATE_LIMIT_STORAGE_URI or self._build_redis_url(self.RATE_LIMIT_REDIS_DB)
 
 
 @lru_cache

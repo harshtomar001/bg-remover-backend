@@ -1,27 +1,21 @@
 from contextlib import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI
+from slowapi.errors import RateLimitExceeded
 from app.api.routes.remove_background import router as remove_background_router
-from app.services.model_registry import model_manager
+from app.api.routes.jobs import router as jobs_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.users import router as users_router
 from app.api.routes.images import router as images_router
 from app.core.config import settings
+from app.core.rate_limiter import limiter, rate_limit_exceeded_handler
+from app.core.security_headers import install_security_headers
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("Starting AI Background Remover backend...")
-
-    print("Loading BiRefNet model...")
-
-    model = model_manager.get_model("birefnet")
-    model.load_model()
-
-    print("Backend is ready!")
-
+    print("Starting AI Background Remover API server...")
     yield
-
-    print("Shutting down AI Background Remover backend...")
+    print("Shutting down AI Background Remover API server...")
 
 
 app = FastAPI(
@@ -31,6 +25,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.FRONTEND_ORIGIN_LIST,
@@ -39,6 +36,10 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-Image-ID"],
 )
+
+# Register at the outer ASGI boundary so security headers are applied to
+# CORS responses, exception handlers, and ServerErrorMiddleware 500 responses.
+install_security_headers(app)
 
 
 @app.get("/")
@@ -59,6 +60,11 @@ app.include_router(
     remove_background_router,
     prefix="/api/v1",
     tags=["Background Removal"],
+)
+app.include_router(
+    jobs_router,
+    prefix="/api/v1",
+    tags=["Jobs"],
 )
 
 app.include_router(auth_router)

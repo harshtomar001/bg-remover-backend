@@ -14,6 +14,12 @@ class ModelInterface(ABC):
         """
         pass
 
+    def unload_model(self) -> None:
+        """
+        Release loaded model weights and device memory when switching models.
+        """
+        return None
+
     @abstractmethod
     def predict_mask(self, image: Image.Image) -> Image.Image:
         """

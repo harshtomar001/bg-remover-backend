@@ -1,3 +1,5 @@
+import gc
+import logging
 from pathlib import Path
 
 import torch
@@ -6,14 +8,15 @@ from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 from transformers import AutoModelForImageSegmentation
 
+from app.core.device import get_device_diagnostics, resolve_torch_device
+
+logger = logging.getLogger(__name__)
 
 # Configuration
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 MODEL_DIR = BASE_DIR / "models" / "BiRefNet-HR"
-
-DEVICE = torch.device("cpu")
 
 RESOLUTION = (1024, 1024)
 
@@ -22,6 +25,7 @@ class BiRefNetHRService:
 
     def __init__(self):
         self.model = None
+        self.device = torch.device("cpu")
 
         self.preprocess = transforms.Compose([
             transforms.Resize(
@@ -36,7 +40,6 @@ class BiRefNetHRService:
         ])
 
     def load_model(self):
-
         if self.model is not None:
             return
 
@@ -45,7 +48,9 @@ class BiRefNetHRService:
                 f"BiRefNet-HR model directory not found: {MODEL_DIR}"
             )
 
-        print("Loading BiRefNet-HR model...")
+        self.device = resolve_torch_device()
+        diagnostics = get_device_diagnostics(self.device)
+        logger.info("Loading BiRefNet-HR model", extra=diagnostics)
 
         self.model = AutoModelForImageSegmentation.from_pretrained(
             str(MODEL_DIR),
@@ -53,13 +58,19 @@ class BiRefNetHRService:
             local_files_only=True
         )
 
-        self.model.to(DEVICE)
+        self.model.to(self.device)
         self.model.eval()
 
-        print("BiRefNet-HR model loaded successfully.")
+        logger.info("BiRefNet-HR model loaded successfully", extra=diagnostics)
+
+    def unload_model(self) -> None:
+        if self.model is not None:
+            self.model = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def predict_mask(self, image: Image.Image) -> Image.Image:
-
         if self.model is None:
             raise RuntimeError(
                 "BiRefNet-HR model has not been loaded."
@@ -70,8 +81,7 @@ class BiRefNetHRService:
         input_tensor = self.preprocess(image).unsqueeze(0)
 
         with torch.inference_mode():
-
-            predictions = self.model(input_tensor.to(DEVICE))
+            predictions = self.model(input_tensor.to(self.device))
 
             mask = predictions[-1].sigmoid().cpu()
 

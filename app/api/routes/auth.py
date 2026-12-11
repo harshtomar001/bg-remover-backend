@@ -27,6 +27,7 @@ from app.services.google_account_service import (
 )
 
 from app.core.config import settings
+from app.core.rate_limiter import limiter
 from app.services.refresh_session_service import (
     create_persistent_session,
     rotate_refresh_session,
@@ -77,7 +78,9 @@ def _clear_refresh_cookie(response: Response) -> None:
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
 )
+@limiter.limit("3/minute")
 def register(
+        request: Request,
         user_data: UserCreate,
         db: Session = Depends(get_db),
 ):
@@ -96,6 +99,7 @@ def register(
     "/login",
     response_model=TokenResponse,
 )
+@limiter.limit("5/minute")
 def login(
         request: Request,
         credentials: UserLogin,
@@ -124,6 +128,7 @@ def login(
     "/google",
     response_model=TokenResponse,
 )
+@limiter.limit("10/minute")
 def google_login(
         request: Request,
         credentials: GoogleLogin,

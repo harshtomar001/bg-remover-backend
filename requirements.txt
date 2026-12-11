@@ -78,6 +78,15 @@ pydantic-settings==2.16.3
 PyJWT==2.15.1
 argon2-cffi==25.1.0
 pwdlib==0.4.2
+slowapi==0.1.10
+limits==5.8.0
 
 # AI background removal
 transparent-background==1.3.4
+
+# Asynchronous task queue and Redis client
+celery==5.7.0
+redis==8.2.0
+
+# Object storage
+boto3==1.44.23

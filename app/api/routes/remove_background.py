@@ -1,28 +1,40 @@
 from io import BytesIO
+import logging
+from typing import Literal
+import warnings
 
 from fastapi import (
     APIRouter,
+    Depends,
     File,
     HTTPException,
+    Query,
     UploadFile,
-    Depends,
+    status,
 )
-from fastapi.responses import Response
 from PIL import Image, UnidentifiedImageError
-from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from app.services.model_registry import model_manager
-from app.services.image_service import save_completed_image
-
-from app.api.dependencies import get_optional_current_user
+from app.core.config import settings
+from app.core.rate_limiter import enforce_remove_background_rate_limit
 from app.db.database import get_db
 from app.models.user import User
+from app.schemas.job import JobSubmissionResponse
+from app.services.job_service import (
+    cleanup_failed_submission,
+    mark_job_queued,
+    stage_and_create_job,
+)
+from app.worker.tasks import process_background_removal
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 MAX_FILE_SIZE = 15 * 1024 * 1024
+MAX_IMAGE_WIDTH = 4096
+MAX_IMAGE_HEIGHT = 4096
 
 ALLOWED_FORMATS = {
     "JPEG",
@@ -37,13 +49,18 @@ FORMAT_CONTENT_TYPES = {
 }
 
 
-@router.post("/remove-background")
+@router.post(
+    "/remove-background",
+    response_model=JobSubmissionResponse,
+    response_model_exclude_none=True,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def remove_background(
-        file: UploadFile = File(...),
-        current_user: User | None = Depends(get_optional_current_user),
-        db: Session = Depends(get_db),
+    file: UploadFile = File(...),
+    model: Literal["inspyrenet", "birefnet", "birefnet_hr"] | None = Query(default=None),
+    current_user: User | None = Depends(enforce_remove_background_rate_limit),
+    db: Session = Depends(get_db),
 ):
-
     # --------------------------------------------------
     # 1. Validate uploaded file
     # --------------------------------------------------
@@ -69,20 +86,35 @@ async def remove_background(
         )
 
     try:
-        with Image.open(BytesIO(image_bytes)) as image:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
 
-            image_format = image.format
+            with Image.open(BytesIO(image_bytes)) as image:
+                image_format = image.format
 
-            if image_format not in ALLOWED_FORMATS:
-                raise HTTPException(
-                    status_code=415,
-                    detail="Only JPEG, PNG, and WebP images are supported.",
-                )
+                if image_format not in ALLOWED_FORMATS:
+                    raise HTTPException(
+                        status_code=415,
+                        detail="Only JPEG, PNG, and WebP images are supported.",
+                    )
 
-            image.verify()
+                width, height = image.size
+                if width > MAX_IMAGE_WIDTH or height > MAX_IMAGE_HEIGHT:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Image dimensions must not exceed "
+                            f"{MAX_IMAGE_WIDTH}×{MAX_IMAGE_HEIGHT} pixels"
+                        ),
+                    )
 
-        with Image.open(BytesIO(image_bytes)) as image:
-            original_image = image.copy()
+                image.verify()
+
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise HTTPException(
+            status_code=400,
+            detail="Image exceeds safe decompression limits.",
+        )
 
     except UnidentifiedImageError:
         raise HTTPException(
@@ -97,81 +129,52 @@ async def remove_background(
         )
 
     # --------------------------------------------------
-    # 2. Run background-removal inference
+    # 2. Stage input image & create durable job record
     # --------------------------------------------------
 
+    model_name = model or settings.DEFAULT_REMOVAL_MODEL
+
     try:
-
-        model = model_manager.get_model("birefnet")
-
-        result = await run_in_threadpool(
-            model.remove_background,
-            original_image,
+        job, raw_guest_token = await run_in_threadpool(
+            stage_and_create_job,
+            db,
+            user_id=current_user.id if current_user is not None else None,
+            original_filename=file.filename,
+            image_bytes=image_bytes,
+            content_type=FORMAT_CONTENT_TYPES[image_format],
+            model_name=model_name,
         )
-
-        output_buffer = BytesIO()
-
-        result.save(output_buffer, format="PNG")
-
-        output_bytes = output_buffer.getvalue()
-
     except Exception as exc:
-
-        print(f"Background removal failed: {exc}")
-
+        logger.exception("Failed to stage background-removal job")
         raise HTTPException(
             status_code=500,
-            detail="Background removal failed. Please try again.",
+            detail="Could not stage image for processing. Please try again.",
         ) from exc
 
     # --------------------------------------------------
-    # 3. Persist images for authenticated users
+    # 3. Enqueue Celery background task
     # --------------------------------------------------
 
-    image_id = None
+    try:
+        task = process_background_removal.apply_async(
+            args=[str(job.id)],
+            task_id=str(job.id),
+        )
+        await run_in_threadpool(mark_job_queued, db, job, str(task.id))
+    except Exception as exc:
+        logger.error(
+            "Failed to enqueue background-removal job %s: %s",
+            job.id,
+            type(exc).__name__,
+        )
+        await run_in_threadpool(cleanup_failed_submission, db, job)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Background removal queue is temporarily unavailable. Please try again.",
+        ) from exc
 
-    if current_user is not None:
-
-        try:
-
-            saved_image = await run_in_threadpool(
-                save_completed_image,
-                db,
-                current_user.id,
-                file.filename,
-                image_bytes,
-                output_bytes,
-                FORMAT_CONTENT_TYPES[image_format],
-                "birefnet",
-            )
-
-            image_id = saved_image.id
-
-        except Exception as exc:
-
-            print(f"Image persistence failed: {exc}")
-
-            raise HTTPException(
-                status_code=500,
-                detail="Image processing succeeded, but saving the image failed.",
-            ) from exc
-
-    # --------------------------------------------------
-    # 4. Return processed PNG
-    # --------------------------------------------------
-
-    headers = {
-        "Content-Disposition": 'attachment; filename="background_removed.png"'
-    }
-
-    # Guests do not receive an image ID.
-    # Authenticated users receive their saved database ID.
-
-    if image_id is not None:
-        headers["X-Image-ID"] = str(image_id)
-
-    return Response(
-        content=output_bytes,
-        media_type="image/png",
-        headers=headers,
+    return JobSubmissionResponse(
+        job_id=job.id,
+        status=job.status,
+        access_token=raw_guest_token,
     )
