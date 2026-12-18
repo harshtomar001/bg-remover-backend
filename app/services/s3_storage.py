@@ -44,6 +44,7 @@ class S3ObjectStorage(StorageInterface):
         addressing_style: str = "auto",
         connect_timeout: float = 5.0,
         read_timeout: float = 30.0,
+        readiness_timeout: float = 2.0,
         max_attempts: int = 3,
         client: Any | None = None,
     ) -> None:
@@ -73,9 +74,13 @@ class S3ObjectStorage(StorageInterface):
         self.region = region.strip()
         self.endpoint_url = normalized_endpoint
         self.prefix = normalized_prefix
+        self._readiness_timeout = readiness_timeout
 
         if client is not None:
             self._client = client
+            self._readiness_client = client
+            self._client_kwargs: dict[str, Any] | None = None
+            self._addressing_style = addressing_style
         else:
             client_config = Config(
                 region_name=self.region,
@@ -98,6 +103,9 @@ class S3ObjectStorage(StorageInterface):
                     client_kwargs["aws_session_token"] = session_token.strip()
 
             self._client = boto3.client(**client_kwargs)
+            self._readiness_client = None
+            self._client_kwargs = client_kwargs
+            self._addressing_style = addressing_style
 
     def resolve_object_key(self, storage_key: str) -> str:
         normalized_key = validate_storage_key(storage_key)
@@ -247,3 +255,34 @@ class S3ObjectStorage(StorageInterface):
         except (ClientError, BotoCoreError) as exc:
             logger.error("Object storage delete_prefix failed: %s", type(exc).__name__)
             raise StorageError("Failed to delete objects under prefix.") from exc
+
+    def check_readiness(self) -> None:
+        if self._readiness_client is None:
+            readiness_config = Config(
+                region_name=self.region,
+                s3={"addressing_style": self._addressing_style},
+                connect_timeout=self._readiness_timeout,
+                read_timeout=self._readiness_timeout,
+                retries={"max_attempts": 1, "mode": "standard"},
+            )
+            kwargs = dict(self._client_kwargs or {})
+            kwargs["config"] = readiness_config
+            self._readiness_client = boto3.client(**kwargs)
+
+        try:
+            self._readiness_client.head_bucket(Bucket=self.bucket)
+        except ClientError as exc:
+            error_info = exc.response.get("Error", {})
+            code = str(error_info.get("Code", ""))
+            status_code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in {"403", "AccessDenied"} or status_code == 403:
+                logger.error("Object storage readiness check failed: permission denied")
+                raise StorageError("Object storage access denied.") from exc
+            if code in {"404", "NoSuchBucket", "NotFound"} or status_code == 404:
+                logger.error("Object storage readiness check failed: bucket not found")
+                raise StorageError("Object storage bucket unavailable.") from exc
+            logger.error("Object storage readiness check failed: %s", type(exc).__name__)
+            raise StorageError("Object storage unavailable.") from exc
+        except BotoCoreError as exc:
+            logger.error("Object storage readiness check failed: %s", type(exc).__name__)
+            raise StorageError("Object storage unreachable.") from exc

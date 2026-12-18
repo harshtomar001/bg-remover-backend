@@ -1,0 +1,31 @@
+# Prometheus configuration for Split-VM API Host (TASK-OPS-05C-FIX)
+# Scrapes local API container on Docker network and Worker VM over private VPC.
+# Remote-writes filtered metrics to Grafana Cloud.
+
+global:
+  scrape_interval: 60s
+  evaluation_interval: 60s
+
+scrape_configs:
+  - job_name: bgremove-api
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials: "${METRICS_AUTH_TOKEN}"
+    static_configs:
+      - targets: ["api:8000"]
+
+  - job_name: bgremove-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["${WORKER_VPC_PRIVATE_IP}:9100"]
+
+remote_write:
+  - url: "${GRAFANA_REMOTE_WRITE_URL}"
+    basic_auth:
+      username: "${GRAFANA_REMOTE_WRITE_USER}"
+      password: "${GRAFANA_REMOTE_WRITE_TOKEN}"
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: "bgremove_.*|up|process_resident_memory_bytes|process_cpu_seconds_total"
+        action: keep

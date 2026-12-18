@@ -1,0 +1,46 @@
+# Production Docker Compose override for BGRemove AI (TASK-OPS-04)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --wait
+#
+# Hardens the base stack for single-host production behind a TLS reverse proxy:
+# - Removes public host port bindings from db, redis, and api.
+# - Binds frontend to loopback (127.0.0.1:8080) for host TLS proxy termination.
+# - Enforces Redis AOF + noeviction so Celery broker messages are never evicted.
+# - Sets production cookie/environment defaults and requires non-empty TRUSTED_PROXY_IPS.
+
+services:
+  db:
+    ports: !reset []
+
+  redis:
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "everysec",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    ports: !reset []
+
+  api:
+    ports: !reset []
+    environment:
+      ENVIRONMENT: production
+      REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-true}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1}
+
+  worker:
+    environment:
+      ENVIRONMENT: production
+
+  beat:
+    environment:
+      ENVIRONMENT: production
+
+  frontend:
+    ports: !reset
+      - "127.0.0.1:8080:8080"

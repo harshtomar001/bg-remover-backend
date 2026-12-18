@@ -1,44 +1,212 @@
+x-backend-env: &backend-env
+  DB_HOST: db
+  DB_PORT: 5432
+  DB_NAME: ${DB_NAME:-bg_remover}
+  DB_USER: ${DB_USER:-postgres}
+  DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+  ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+  REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+  REFRESH_COOKIE_NAME: ${REFRESH_COOKIE_NAME:-bgremove_refresh}
+  REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-false}
+  REFRESH_COOKIE_SAMESITE: ${REFRESH_COOKIE_SAMESITE:-lax}
+  REFRESH_COOKIE_PATH: ${REFRESH_COOKIE_PATH:-/auth}
+  ENVIRONMENT: ${ENVIRONMENT:-production}
+  FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+  TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+  CELERY_BROKER_DB: ${CELERY_BROKER_DB:-0}
+  CELERY_RESULT_DB: ${CELERY_RESULT_DB:-1}
+  RATE_LIMIT_REDIS_DB: ${RATE_LIMIT_REDIS_DB:-2}
+  CELERY_TASK_DEFAULT_QUEUE: ${CELERY_TASK_DEFAULT_QUEUE:-bg_removal}
+  CELERY_TASK_TIME_LIMIT_SECONDS: ${CELERY_TASK_TIME_LIMIT_SECONDS:-300}
+  CELERY_TASK_SOFT_TIME_LIMIT_SECONDS: ${CELERY_TASK_SOFT_TIME_LIMIT_SECONDS:-240}
+  CELERY_RESULT_EXPIRES_SECONDS: ${CELERY_RESULT_EXPIRES_SECONDS:-3600}
+  CELERY_WORKER_CONCURRENCY: ${CELERY_WORKER_CONCURRENCY:-1}
+  DEFAULT_REMOVAL_MODEL: ${DEFAULT_REMOVAL_MODEL:-inspyrenet}
+  AI_DEVICE: ${AI_DEVICE:-cpu}
+  GUEST_JOB_EXPIRE_MINUTES: ${GUEST_JOB_EXPIRE_MINUTES:-60}
+  STALE_JOB_TIMEOUT_SECONDS: ${STALE_JOB_TIMEOUT_SECONDS:-600}
+  STALE_JOB_RECOVERY_INTERVAL_SECONDS: ${STALE_JOB_RECOVERY_INTERVAL_SECONDS:-300}
+  GUEST_CLEANUP_INTERVAL_SECONDS: ${GUEST_CLEANUP_INTERVAL_SECONDS:-900}
+  CELERY_BEAT_TIMEZONE: ${CELERY_BEAT_TIMEZONE:-UTC}
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+  STORAGE_ROOT: /app/storage
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+  S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
+  S3_PREFIX: ${S3_PREFIX:-}
+  S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
+  HF_HOME: /app/cache/huggingface
+  TORCH_HOME: /app/cache/torch
+
 services:
   db:
     image: postgres:16
     container_name: bg_remover_db
     restart: unless-stopped
-
     environment:
-      POSTGRES_DB: bg_remover
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-
+      POSTGRES_DB: ${DB_NAME:-bg_remover}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
     ports:
       - "5434:5432"
-
     volumes:
       - postgres_data:/var/lib/postgresql/data
-
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d bg_remover"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-bg_remover}"]
       interval: 5s
       timeout: 5s
       retries: 5
+    networks:
+      - bgremove_net
 
   redis:
     image: redis:7.4-alpine
     container_name: bg_remover_redis
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
-
     ports:
       - "6379:6379"
-
     volumes:
       - redis_data:/data
-
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 5
+    networks:
+      - bgremove_net
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bgremove-backend:local
+    container_name: bg_remover_api
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *backend-env
+      WORKER_PRELOAD_MODEL: "false"
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_AUTH_TOKEN:
+    ports:
+      - "8000:8000"
+    volumes:
+      - backend_storage:/app/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - bgremove_net
+
+  worker:
+    image: bgremove-backend:local
+    container_name: bg_remover_worker
+    restart: unless-stopped
+    command:
+      [
+        "celery",
+        "-A",
+        "app.worker.celery_app",
+        "worker",
+        "--loglevel=info",
+        "--pool=prefork",
+        "--concurrency=1",
+        "-Q",
+        "bg_removal",
+      ]
+    environment:
+      <<: *backend-env
+      WORKER_PRELOAD_MODEL: ${WORKER_PRELOAD_MODEL:-true}
+      WORKER_METRICS_ENABLED: ${WORKER_METRICS_ENABLED:-true}
+      WORKER_METRICS_PORT: ${WORKER_METRICS_PORT:-9100}
+    expose:
+      - "9100"
+    volumes:
+      - backend_storage:/app/storage
+      - hf_cache:/app/cache/huggingface
+      - torch_cache:/app/cache/torch
+      - model_weights:/app/models
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping -d celery@$$HOSTNAME || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - bgremove_net
+
+  beat:
+    image: bgremove-backend:local
+    container_name: bg_remover_beat
+    restart: unless-stopped
+    command:
+      [
+        "celery",
+        "-A",
+        "app.worker.celery_app",
+        "beat",
+        "--loglevel=info",
+        "--schedule=/tmp/celerybeat-schedule",
+      ]
+    environment:
+      <<: *backend-env
+      WORKER_PRELOAD_MODEL: "false"
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_AUTH_TOKEN:
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    networks:
+      - bgremove_net
+
+  frontend:
+    build:
+      context: ../bg_remover_ui
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+        VITE_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    image: bgremove-frontend:local
+    container_name: bg_remover_frontend
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - bgremove_net
 
 volumes:
   postgres_data:
   redis_data:
+  backend_storage:
+  hf_cache:
+  torch_cache:
+  model_weights:
+
+networks:
+  bgremove_net:
+    driver: bridge

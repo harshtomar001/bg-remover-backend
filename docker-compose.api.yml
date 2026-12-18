@@ -1,0 +1,114 @@
+# Split-VM Production Docker Compose: API VM (TASK-OPS-05C-FIX)
+# Target host: DigitalOcean BLR1 API Droplet (2 vCPU / 4 GiB RAM)
+# Runs: FastAPI API + Nginx frontend + private Prometheus collector
+# External dependencies (mandatory): Managed PostgreSQL, Managed Valkey, Cloudflare R2
+
+x-api-env: &api-env
+  DB_HOST: ${DB_HOST:?DB_HOST is required}
+  DB_PORT: ${DB_PORT:-25061}
+  DB_NAME: ${DB_NAME:?DB_NAME is required}
+  DB_USER: ${DB_USER:?DB_USER is required}
+  DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-3}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-4}
+  DB_SSL_MODE: ${DB_SSL_MODE:-require}
+  DB_SSL_ROOT_CERT: ${DB_SSL_ROOT_CERT:-}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+  ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+  REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+  REFRESH_COOKIE_NAME: ${REFRESH_COOKIE_NAME:-bgremove_refresh}
+  REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-true}
+  REFRESH_COOKIE_SAMESITE: ${REFRESH_COOKIE_SAMESITE:-lax}
+  REFRESH_COOKIE_PATH: ${REFRESH_COOKIE_PATH:-/auth}
+  ENVIRONMENT: production
+  FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:?FRONTEND_ORIGINS is required}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+  TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:?TRUSTED_PROXY_IPS is required}
+  REDIS_HOST: ${REDIS_HOST:?REDIS_HOST is required}
+  REDIS_PORT: ${REDIS_PORT:-25061}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+  REDIS_SSL: ${REDIS_SSL:-true}
+  CELERY_BROKER_DB: ${CELERY_BROKER_DB:-0}
+  CELERY_RESULT_DB: ${CELERY_RESULT_DB:-1}
+  RATE_LIMIT_REDIS_DB: ${RATE_LIMIT_REDIS_DB:-2}
+  CELERY_TASK_DEFAULT_QUEUE: ${CELERY_TASK_DEFAULT_QUEUE:-bg_removal}
+  DEFAULT_REMOVAL_MODEL: ${DEFAULT_REMOVAL_MODEL:-inspyrenet}
+  STORAGE_BACKEND: s3
+  S3_BUCKET: ${S3_BUCKET:?S3_BUCKET is required}
+  S3_REGION: ${S3_REGION:-auto}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:?S3_ENDPOINT_URL is required}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?S3_ACCESS_KEY_ID is required}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?S3_SECRET_ACCESS_KEY is required}
+  S3_PREFIX: ${S3_PREFIX:-}
+  S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FORMAT: json
+  METRICS_ENABLED: "true"
+  METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:?METRICS_AUTH_TOKEN is required}
+  WORKER_PRELOAD_MODEL: "false"
+
+services:
+  api:
+    image: ${BACKEND_IMAGE:-bgremove-backend:prod}
+    container_name: bg_remover_api
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *api-env
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - bgremove_api_net
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-bgremove-frontend:prod}
+    container_name: bg_remover_frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_BIND_ADDR:-127.0.0.1:8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - bgremove_api_net
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: bg_remover_prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=24h"
+      - "--enable-feature=expand-environment-variables"
+    environment:
+      WORKER_VPC_PRIVATE_IP: ${WORKER_VPC_PRIVATE_IP:?WORKER_VPC_PRIVATE_IP is required}
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:?METRICS_AUTH_TOKEN is required}
+      GRAFANA_REMOTE_WRITE_URL: ${GRAFANA_REMOTE_WRITE_URL:-}
+      GRAFANA_REMOTE_WRITE_USER: ${GRAFANA_REMOTE_WRITE_USER:-}
+      GRAFANA_REMOTE_WRITE_TOKEN: ${GRAFANA_REMOTE_WRITE_TOKEN:-}
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - bgremove_api_net
+
+volumes:
+  prometheus_data:
+
+networks:
+  bgremove_api_net:
+    driver: bridge

@@ -158,3 +158,7 @@ class StorageInterface(ABC):
     @abstractmethod
     def delete_prefix(self, prefix_key: str) -> bool:
         """Delete all objects under a logical prefix key."""
+
+    @abstractmethod
+    def check_readiness(self) -> None:
+        """Perform a lightweight, non-destructive storage readiness check."""

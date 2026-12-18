@@ -21,6 +21,10 @@ celery_app.conf.update(
             "task": "app.worker.tasks.recover_stale_jobs_task",
             "schedule": float(settings.STALE_JOB_RECOVERY_INTERVAL_SECONDS),
         },
+        "reconcile-stale-queued-jobs": {
+            "task": "app.worker.tasks.reconcile_stale_queued_jobs_task",
+            "schedule": float(settings.QUEUED_JOB_RECONCILE_INTERVAL_SECONDS),
+        },
         "cleanup-expired-guest-jobs": {
             "task": "app.worker.tasks.cleanup_expired_guest_jobs_task",
             "schedule": float(settings.GUEST_CLEANUP_INTERVAL_SECONDS),

@@ -146,3 +146,30 @@ Run models sequentially (never concurrently in the same process) via:
 cd bg_remover_backend
 .\.venv-ai\Scripts\python.exe scripts\benchmark_models.py --models inspyrenet --image mock_images\test_input.png
 ```
+
+---
+
+## Durable Queued-Job Reconciliation & Atomic Worker Claims (`TASK-AI-01-C3`)
+
+PostgreSQL (`processing_jobs`) is the authoritative source of job state; Redis/Valkey acts only as the transport and transient result backend.
+
+### Job State Transitions
+
+- `pending -> queued`: `mark_job_queued()` sets `status='queued'`, `celery_task_id`, and `last_enqueued_at=now`.
+- `queued -> processing`: `claim_queued_job_for_processing()` executes an atomic conditional `UPDATE ... WHERE id=:id AND status='queued' AND (expires_at IS NULL OR expires_at > :now) RETURNING attempts`, incrementing `attempts` and setting `started_at`.
+- `processing -> completed`: `complete_claimed_job()` executes a fenced `UPDATE ... WHERE id=:id AND status='processing' AND attempts=:claimed_attempt`.
+- `processing -> failed`: `fail_claimed_job()` or `recover_stale_processing_jobs()` (for jobs exceeding `STALE_JOB_TIMEOUT_SECONDS`).
+- `processing -> queued` (retry): `requeue_claimed_job_for_retry()` resets `status='queued'` and sets `last_enqueued_at = now + countdown` before raising `self.retry(...)`.
+
+### Queued-Job Reconciliation Eligibility
+
+Celery Beat runs `app.worker.tasks.reconcile_stale_queued_jobs_task` every `QUEUED_JOB_RECONCILE_INTERVAL_SECONDS` (default `60s`):
+- Queries at most `QUEUED_JOB_RECONCILE_BATCH_SIZE` (default `50`) rows where `status='queued'`, not expired, and `last_enqueued_at <= now - QUEUED_JOB_RECONCILE_GRACE_SECONDS` (default `120s`, falling back to `created_at` when `last_enqueued_at IS NULL`).
+- Atomically advances `last_enqueued_at=now` and commits **before** calling `apply_async` so no database lock is held during broker network I/O and overlapping Beat runs cannot double-publish.
+- Broker publication failures log safely and leave `status='queued'` so the job is retried on a subsequent grace cycle rather than falsely failing.
+
+### Duplicate Delivery, Crash Recovery & Known Limitations
+
+- **Duplicate Delivery:** If a task is delivered twice or raced with reconciliation, only the worker whose atomic `claim_queued_job_for_processing()` succeeds runs inference; the second delivery receives `None` and exits without loading the image or model.
+- **Stale Worker Fencing:** If Worker A stalls past `STALE_JOB_TIMEOUT_SECONDS` and `recover_stale_processing_jobs()` marks the job `failed`, Worker A's later fenced `UPDATE (... WHERE status='processing' AND attempts=1)` affects `0` rows and cannot overwrite the recovered state.
+- **Known Limitations:** Live Valkey broker-loss restarts and multi-container Docker `--pool=prefork` runs are not executed in the unit test suite; unit tests validate concurrency and recovery against SQLite transactions and mocked Celery/model layers.

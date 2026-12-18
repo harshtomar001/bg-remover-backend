@@ -5,9 +5,10 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Callable
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -109,8 +110,10 @@ def stage_and_create_job(
 
 
 def mark_job_queued(db: Session, job: ProcessingJob, task_id: str) -> ProcessingJob:
+    now = datetime.now(timezone.utc)
     job.status = "queued"
     job.celery_task_id = task_id
+    job.last_enqueued_at = now
     db.commit()
     db.refresh(job)
     logger.info(
@@ -118,6 +121,139 @@ def mark_job_queued(db: Session, job: ProcessingJob, task_id: str) -> Processing
         extra={"job_id": str(job.id), "task_id": task_id, "model_name": job.model_name},
     )
     return job
+
+
+def claim_queued_job_for_processing(
+    db: Session,
+    job_id: UUID,
+    *,
+    now: datetime | None = None,
+) -> int | None:
+    """
+    Atomically claim a queued, unexpired job for execution.
+
+    Returns the incremented attempt number when claimed, or None if the job
+    is missing, expired, already processing, completed, or failed.
+    """
+    current = now or datetime.now(timezone.utc)
+    stmt = (
+        update(ProcessingJob)
+        .where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.status == "queued",
+            or_(
+                ProcessingJob.expires_at.is_(None),
+                ProcessingJob.expires_at > current,
+            ),
+        )
+        .values(
+            status="processing",
+            attempts=ProcessingJob.attempts + 1,
+            started_at=current,
+            updated_at=current,
+        )
+        .returning(ProcessingJob.attempts)
+        .execution_options(synchronize_session=False)
+    )
+    claimed_attempt = db.execute(stmt).scalar_one_or_none()
+    db.commit()
+    return int(claimed_attempt) if claimed_attempt is not None else None
+
+
+def complete_claimed_job(
+    db: Session,
+    *,
+    job_id: UUID,
+    claimed_attempt: int,
+    processed_storage_key: str,
+    image_id: UUID | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """
+    Atomically mark a claimed job completed only if this attempt still owns it.
+    Prevents stale workers from overwriting newer attempts or recovered failures.
+    """
+    current = now or datetime.now(timezone.utc)
+    stmt = (
+        update(ProcessingJob)
+        .where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.status == "processing",
+            ProcessingJob.attempts == claimed_attempt,
+        )
+        .values(
+            status="completed",
+            error_message=None,
+            completed_at=current,
+            processed_storage_key=processed_storage_key,
+            image_id=image_id,
+            updated_at=current,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    result = db.execute(stmt)
+    db.commit()
+    return int(result.rowcount or 0) == 1
+
+
+def fail_claimed_job(
+    db: Session,
+    *,
+    job_id: UUID,
+    claimed_attempt: int,
+    message: str = SAFE_JOB_FAILURE_MESSAGE,
+    now: datetime | None = None,
+) -> bool:
+    """Atomically mark a claimed job failed only if this attempt still owns it."""
+    current = now or datetime.now(timezone.utc)
+    stmt = (
+        update(ProcessingJob)
+        .where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.status == "processing",
+            ProcessingJob.attempts == claimed_attempt,
+        )
+        .values(
+            status="failed",
+            error_message=message,
+            completed_at=current,
+            updated_at=current,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    result = db.execute(stmt)
+    db.commit()
+    return int(result.rowcount or 0) == 1
+
+
+def requeue_claimed_job_for_retry(
+    db: Session,
+    *,
+    job_id: UUID,
+    claimed_attempt: int,
+    countdown_seconds: int = 0,
+    now: datetime | None = None,
+) -> bool:
+    """Atomically return a claimed job to 'queued' for retry if this attempt still owns it."""
+    current = now or datetime.now(timezone.utc)
+    next_enqueue = current + timedelta(seconds=max(0, countdown_seconds))
+    stmt = (
+        update(ProcessingJob)
+        .where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.status == "processing",
+            ProcessingJob.attempts == claimed_attempt,
+        )
+        .values(
+            status="queued",
+            last_enqueued_at=next_enqueue,
+            updated_at=current,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    result = db.execute(stmt)
+    db.commit()
+    return int(result.rowcount or 0) == 1
 
 
 def cleanup_failed_submission(db: Session, job: ProcessingJob) -> None:
@@ -195,6 +331,109 @@ def recover_stale_processing_jobs(db: Session, timeout_seconds: int | None = Non
     )
     db.commit()
     return int(result.rowcount or 0)
+
+
+def reconcile_stale_queued_jobs(
+    db: Session,
+    *,
+    publish_fn: Callable[[ProcessingJob], Any],
+    grace_seconds: int | None = None,
+    batch_size: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """
+    Discover queued jobs that exceeded the dispatch grace interval (e.g. after
+    Redis/Valkey broker message loss), atomically advance their dispatch lease
+    timestamp, commit before network I/O, and republish them in bounded batches.
+    """
+    current = now or datetime.now(timezone.utc)
+    effective_grace = (
+        grace_seconds if grace_seconds is not None else settings.QUEUED_JOB_RECONCILE_GRACE_SECONDS
+    )
+    effective_batch = (
+        batch_size if batch_size is not None else settings.QUEUED_JOB_RECONCILE_BATCH_SIZE
+    )
+    cutoff = current - timedelta(seconds=effective_grace)
+
+    candidate_jobs = db.scalars(
+        select(ProcessingJob)
+        .where(
+            ProcessingJob.status == "queued",
+            or_(
+                ProcessingJob.expires_at.is_(None),
+                ProcessingJob.expires_at > current,
+            ),
+            or_(
+                and_(
+                    ProcessingJob.last_enqueued_at.is_not(None),
+                    ProcessingJob.last_enqueued_at <= cutoff,
+                ),
+                and_(
+                    ProcessingJob.last_enqueued_at.is_(None),
+                    ProcessingJob.created_at <= cutoff,
+                ),
+            ),
+        )
+        .order_by(ProcessingJob.created_at.asc())
+        .limit(effective_batch)
+    ).all()
+
+    republished = 0
+    publish_failed = 0
+    skipped = 0
+
+    for job in candidate_jobs:
+        claim_dispatch_stmt = (
+            update(ProcessingJob)
+            .where(
+                ProcessingJob.id == job.id,
+                ProcessingJob.status == "queued",
+                or_(
+                    ProcessingJob.expires_at.is_(None),
+                    ProcessingJob.expires_at > current,
+                ),
+                or_(
+                    and_(
+                        ProcessingJob.last_enqueued_at.is_not(None),
+                        ProcessingJob.last_enqueued_at <= cutoff,
+                    ),
+                    and_(
+                        ProcessingJob.last_enqueued_at.is_(None),
+                        ProcessingJob.created_at <= cutoff,
+                    ),
+                ),
+            )
+            .values(
+                last_enqueued_at=current,
+                updated_at=current,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        res = db.execute(claim_dispatch_stmt)
+        db.commit()
+        if int(res.rowcount or 0) != 1:
+            skipped += 1
+            continue
+
+        try:
+            publish_fn(job)
+            republished += 1
+        except Exception as exc:
+            publish_failed += 1
+            logger.warning(
+                "Failed to republish stale queued job %s: %s",
+                job.id,
+                type(exc).__name__,
+                extra={"event": "queued_job_republish_failed", "job_id": str(job.id)},
+            )
+
+    return {
+        "examined": len(candidate_jobs),
+        "eligible": republished + publish_failed,
+        "republished": republished,
+        "publish_failed": publish_failed,
+        "skipped": skipped,
+    }
 
 
 def cleanup_expired_guest_jobs(db: Session) -> int:

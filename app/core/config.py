@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     DB_NAME: str = "bg_remover"
     DB_USER: str = "postgres"
     DB_PASSWORD: str
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+    DB_SSL_MODE: Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] | None = None
+    DB_SSL_ROOT_CERT: str | None = None
 
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
@@ -36,6 +40,7 @@ class Settings(BaseSettings):
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379
     REDIS_PASSWORD: str | None = None
+    REDIS_SSL: bool = False
     CELERY_BROKER_DB: int = 0
     CELERY_RESULT_DB: int = 1
     RATE_LIMIT_REDIS_DB: int = 2
@@ -52,6 +57,9 @@ class Settings(BaseSettings):
     GUEST_JOB_EXPIRE_MINUTES: int = 60
     STALE_JOB_TIMEOUT_SECONDS: int = 600
     STALE_JOB_RECOVERY_INTERVAL_SECONDS: int = 300
+    QUEUED_JOB_RECONCILE_GRACE_SECONDS: int = 120
+    QUEUED_JOB_RECONCILE_INTERVAL_SECONDS: int = 60
+    QUEUED_JOB_RECONCILE_BATCH_SIZE: int = 50
     GUEST_CLEANUP_INTERVAL_SECONDS: int = 900
     CELERY_BEAT_TIMEZONE: str = "UTC"
 
@@ -67,7 +75,17 @@ class Settings(BaseSettings):
     S3_ADDRESSING_STYLE: Literal["auto", "path", "virtual"] = "auto"
     S3_CONNECT_TIMEOUT_SECONDS: float = 5.0
     S3_READ_TIMEOUT_SECONDS: float = 30.0
+    S3_READINESS_TIMEOUT_SECONDS: float = 2.0
     S3_MAX_ATTEMPTS: int = 3
+
+    LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: Literal["json", "text"] = "json"
+    SERVICE_NAME: str = "bgremove-api"
+    METRICS_ENABLED: bool = True
+    METRICS_AUTH_TOKEN: str | None = None
+    WORKER_METRICS_ENABLED: bool = True
+    WORKER_METRICS_HOST: str = "0.0.0.0"
+    WORKER_METRICS_PORT: int = 9100
 
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
@@ -103,15 +121,41 @@ class Settings(BaseSettings):
 
         return self
 
+    @model_validator(mode="after")
+    def validate_metrics_settings(self) -> "Settings":
+        if self.METRICS_AUTH_TOKEN is not None and not self.METRICS_AUTH_TOKEN.strip():
+            raise ValueError(
+                "METRICS_AUTH_TOKEN must not be empty or whitespace when explicitly configured."
+            )
+
+        if self.QUEUED_JOB_RECONCILE_GRACE_SECONDS < 1:
+            raise ValueError("QUEUED_JOB_RECONCILE_GRACE_SECONDS must be at least 1.")
+        if self.QUEUED_JOB_RECONCILE_INTERVAL_SECONDS < 1:
+            raise ValueError("QUEUED_JOB_RECONCILE_INTERVAL_SECONDS must be at least 1.")
+        if self.QUEUED_JOB_RECONCILE_BATCH_SIZE < 1:
+            raise ValueError("QUEUED_JOB_RECONCILE_BATCH_SIZE must be at least 1.")
+        if self.DB_POOL_SIZE < 1:
+            raise ValueError("DB_POOL_SIZE must be at least 1.")
+        if self.DB_MAX_OVERFLOW < 0:
+            raise ValueError("DB_MAX_OVERFLOW must be 0 or greater.")
+
+        return self
+
     @property
     def DATABASE_URL(self) -> URL:
+        query: dict[str, str] = {}
+        if self.DB_SSL_MODE:
+            query["sslmode"] = self.DB_SSL_MODE
+        if self.DB_SSL_ROOT_CERT:
+            query["sslrootcert"] = self.DB_SSL_ROOT_CERT
         return URL.create(
             drivername="postgresql+psycopg",
             username=self.DB_USER,
             password=self.DB_PASSWORD,
             host=self.DB_HOST,
             port=self.DB_PORT,
-            database=self.DB_NAME
+            database=self.DB_NAME,
+            query=query,
         )
 
     @property
@@ -123,8 +167,10 @@ class Settings(BaseSettings):
         return self.REFRESH_COOKIE_SECURE or self.ENVIRONMENT.lower() == "production"
 
     def _build_redis_url(self, db: int) -> str:
+        scheme = "rediss" if self.REDIS_SSL else "redis"
         auth = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
-        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{db}"
+        suffix = "?ssl_cert_reqs=CERT_REQUIRED" if self.REDIS_SSL else ""
+        return f"{scheme}://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{db}{suffix}"
 
     @property
     def EFFECTIVE_CELERY_BROKER_URL(self) -> str:

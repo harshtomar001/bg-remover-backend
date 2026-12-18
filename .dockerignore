@@ -1,0 +1,46 @@
+.git
+.gitignore
+.venv
+.venv-ai
+venv
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Local databases, logs, and temporary files
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.tmp
+
+# Local storage, test outputs, and model weights (mounted at runtime)
+storage/
+mock_images/
+models/
+*.pth
+*.pt
+*.safetensors
+*.onnx
+*.ckpt
+*.bin
+*_test_output.*
+service_test_mask.png
+test_mask.png
+test_out_2.png
+test_output.png
+test_birefnet*.py
+
+# IDE and OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

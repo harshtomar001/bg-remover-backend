@@ -57,6 +57,7 @@ def get_storage() -> StorageInterface:
                 addressing_style=settings.S3_ADDRESSING_STYLE,
                 connect_timeout=settings.S3_CONNECT_TIMEOUT_SECONDS,
                 read_timeout=settings.S3_READ_TIMEOUT_SECONDS,
+                readiness_timeout=settings.S3_READINESS_TIMEOUT_SECONDS,
                 max_attempts=settings.S3_MAX_ATTEMPTS,
             )
             _s3_storage_cache = (cache_key, instance)

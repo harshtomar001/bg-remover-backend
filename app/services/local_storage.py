@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from app.services.storage_interface import (
+    StorageError,
     StorageInterface,
     StorageObjectStream,
     validate_storage_key,
@@ -151,3 +152,10 @@ class LocalFilesystemStorage(StorageInterface):
             raise ValueError("User storage path is not a directory.")
         shutil.rmtree(directory)
         return True
+
+    def check_readiness(self) -> None:
+        root = self.root_dir
+        if not root.exists() or not root.is_dir():
+            raise StorageError("Local storage directory does not exist.")
+        if not os.access(root, os.R_OK | os.W_OK | os.X_OK):
+            raise StorageError("Local storage directory is not accessible.")

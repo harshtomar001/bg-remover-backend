@@ -1,3 +1,4 @@
+import inspect
 from io import BytesIO
 import logging
 from typing import Literal
@@ -17,6 +18,8 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
+from app.core.logging import get_request_id
+from app.core.metrics import JOBS_CREATED_TOTAL
 from app.core.rate_limiter import enforce_remove_background_rate_limit
 from app.db.database import get_db
 from app.models.user import User
@@ -156,11 +159,21 @@ async def remove_background(
     # --------------------------------------------------
 
     try:
-        task = process_background_removal.apply_async(
-            args=[str(job.id)],
-            task_id=str(job.id),
-        )
+        request_id = get_request_id()
+        apply_kwargs: dict[str, object] = {
+            "args": [str(job.id)],
+            "task_id": str(job.id),
+        }
+        if request_id:
+            apply_params = inspect.signature(process_background_removal.apply_async).parameters
+            if "headers" in apply_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in apply_params.values()
+            ):
+                apply_kwargs["headers"] = {"request_id": request_id}
+        task = process_background_removal.apply_async(**apply_kwargs)
         await run_in_threadpool(mark_job_queued, db, job, str(task.id))
+        caller_type = "authenticated" if current_user is not None else "guest"
+        JOBS_CREATED_TOTAL.labels(model_name=model_name, caller_type=caller_type).inc()
     except Exception as exc:
         logger.error(
             "Failed to enqueue background-removal job %s: %s",
