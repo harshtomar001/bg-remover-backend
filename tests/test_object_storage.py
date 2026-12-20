@@ -322,6 +322,7 @@ def test_s3_delete_prefix_batches():
         {"Contents": [{"Key": "app/users/u1/a.png"}, {"Key": "app/users/u1/b.png"}]}
     ]
     fake_client.get_paginator.return_value = paginator
+    fake_client.delete_objects.return_value = {"Errors": []}
 
     storage = S3ObjectStorage(
         bucket="my-bucket",
@@ -340,6 +341,27 @@ def test_s3_delete_prefix_batches():
             "Quiet": True,
         },
     )
+
+
+def test_s3_delete_prefix_surfaces_per_object_failures():
+    fake_client = MagicMock()
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {"Contents": [{"Key": "users/u1/a.png"}]}
+    ]
+    fake_client.get_paginator.return_value = paginator
+    fake_client.delete_objects.return_value = {
+        "Errors": [{"Key": "users/u1/a.png", "Code": "AccessDenied"}]
+    }
+
+    storage = S3ObjectStorage(
+        bucket="my-bucket",
+        region="us-east-1",
+        client=fake_client,
+    )
+
+    with pytest.raises(StorageError, match="Failed to delete objects under prefix"):
+        storage.delete_prefix("users/u1")
 
 
 # ---------------------------------------------------------------------------
@@ -395,13 +417,14 @@ def test_end_to_end_authenticated_and_guest_storage_and_cleanup(isolated_app, mo
 
     enqueued: list[str] = []
 
-    def fake_delay(job_id: str):
+    def fake_apply_async(*, args, task_id, **_kwargs):
+        job_id = args[0]
         enqueued.append(job_id)
-        return MagicMock(id=f"celery-{job_id}")
+        return MagicMock(id=task_id)
 
     monkeypatch.setattr(
-        "app.api.routes.remove_background.process_background_removal.delay",
-        fake_delay,
+        "app.api.routes.remove_background.process_background_removal.apply_async",
+        fake_apply_async,
     )
 
     # Create two users to verify ownership isolation
@@ -473,6 +496,7 @@ def test_end_to_end_authenticated_and_guest_storage_and_cleanup(isolated_app, mo
         )
         assert auth_resp.status_code == 202
         auth_job_id = auth_resp.json()["job_id"]
+        assert enqueued == [guest_job_id, auth_job_id]
 
         worker_result = tasks.process_background_removal.run(auth_job_id)
         assert worker_result["status"] == "completed"

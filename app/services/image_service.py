@@ -16,6 +16,7 @@ from app.services.image_storage_service import (
     read_image,
     save_image,
 )
+from app.services.user_service import get_locked_active_user
 
 logger = logging.getLogger(__name__)
 _DEFAULT_READ_IMAGE = read_image
@@ -31,6 +32,7 @@ def save_completed_image(
         model_used: str | None = None,
 ) -> Image:
 
+    get_locked_active_user(db, user_id)
     image_id = uuid.uuid4()
 
     extension = Path(original_filename).suffix.lower()

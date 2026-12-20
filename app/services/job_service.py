@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.processing_job import ProcessingJob
 from app.services.image_storage_service import StorageError, delete_image, save_image
+from app.services.user_service import get_locked_active_user
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ def stage_and_create_job(
         extension = ".png"
 
     if user_id is not None:
+        get_locked_active_user(db, user_id)
         input_key = f"jobs/{user_id}/{job_id}/original{extension}"
         raw_token = None
         token_hash = None

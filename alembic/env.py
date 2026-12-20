@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, pool
 from app.core.config import settings
 from app.db.database import Base
 
-from app.models import Image, ProcessingJob, RefreshSession, User  # noqa: F401
+from app.models import Image, PasswordResetToken, ProcessingJob, RefreshSession, User  # noqa: F401
 
 # Alembic configuration
 config = context.config

@@ -138,6 +138,21 @@ def delete_user_images(user_id: UUID) -> bool:
     return get_storage().delete_prefix(f"users/{user_id}")
 
 
+def delete_user_assets(user_id: UUID) -> bool:
+    """Delete all persisted images and staged jobs belonging to a user."""
+    if not isinstance(user_id, UUID):
+        raise ValueError("user_id must be a valid UUID.")
+
+    storage = get_storage()
+    deleted_any = False
+    try:
+        for prefix in (f"users/{user_id}", f"jobs/{user_id}"):
+            deleted_any = storage.delete_prefix(prefix) or deleted_any
+    except (OSError, StorageError) as exc:
+        raise StorageError("Failed to delete user assets.") from exc
+    return deleted_any
+
+
 __all__ = [
     "STORAGE_ROOT",
     "StorageError",
@@ -155,4 +170,5 @@ __all__ = [
     "delete_image",
     "image_exists",
     "delete_user_images",
+    "delete_user_assets",
 ]

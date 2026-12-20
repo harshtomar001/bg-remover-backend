@@ -11,6 +11,7 @@ from app.schemas.user import (
 )
 
 from app.api.dependencies import get_current_user
+from app.services.image_storage_service import StorageError
 
 from app.services.user_service import (
     get_user_profile,
@@ -53,7 +54,13 @@ def delete_my_account(
         db: Session = Depends(get_db),
         current_user: User = Depends(get_current_user),
 ):
-    delete_user_account(db, current_user)
+    try:
+        delete_user_account(db, current_user)
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Storage service temporarily unavailable.",
+        ) from exc
 
     return UserDeleteResponse(
         message="Account deleted successfully."

@@ -231,7 +231,10 @@ def test_api_to_worker_correlation_propagation(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_metrics_endpoint_uses_route_templates_and_degrades_safely_without_redis(monkeypatch):
+def test_metrics_endpoint_uses_route_templates_and_degrades_safely_without_redis(
+    monkeypatch,
+    isolated_sqlite_db,
+):
     def fake_redis_fail(*_args, **_kwargs):
         raise ConnectionError("redis unreachable: redis://:super-secret@redis:6379/0")
 
@@ -241,7 +244,8 @@ def test_metrics_endpoint_uses_route_templates_and_degrades_safely_without_redis
     with TestClient(app) as client:
         # Hit an endpoint with a UUID path param to confirm route template is used, not raw UUID
         fake_id = str(uuid.uuid4())
-        client.get(f"/api/v1/jobs/{fake_id}")
+        job_response = client.get(f"/api/v1/jobs/{fake_id}")
+        assert job_response.status_code == 404
 
         resp = client.get("/metrics")
         assert resp.status_code == 200

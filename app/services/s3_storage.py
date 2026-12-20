@@ -246,10 +246,13 @@ class S3ObjectStorage(StorageInterface):
                 objects = [{"Key": item["Key"]} for item in contents if item.get("Key")]
                 if not objects:
                     continue
-                self._client.delete_objects(
+                response = self._client.delete_objects(
                     Bucket=self.bucket,
                     Delete={"Objects": objects, "Quiet": True},
                 )
+                if response.get("Errors"):
+                    logger.error("Object storage delete_prefix returned per-object failures")
+                    raise StorageError("Failed to delete objects under prefix.")
                 deleted_any = True
             return deleted_any
         except (ClientError, BotoCoreError) as exc:

@@ -29,6 +29,7 @@ from app.services.job_service import (
     mark_job_queued,
     stage_and_create_job,
 )
+from app.services.user_service import UserUnavailableError
 from app.worker.tasks import process_background_removal
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,11 @@ async def remove_background(
             content_type=FORMAT_CONTENT_TYPES[image_format],
             model_name=model_name,
         )
+    except UserUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is no longer available.",
+        ) from exc
     except Exception as exc:
         logger.exception("Failed to stage background-removal job")
         raise HTTPException(

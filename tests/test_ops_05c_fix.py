@@ -34,6 +34,8 @@ def test_db_pool_defaults_and_production_overrides(monkeypatch):
         DB_POOL_SIZE=3,
         DB_MAX_OVERFLOW=4,
         DB_SSL_MODE="require",
+        CELERY_BROKER_URL=None,
+        CELERY_RESULT_BACKEND=None,
         REDIS_SSL=True,
         REDIS_HOST="valkey.internal",
         REDIS_PORT=25061,
@@ -58,6 +60,29 @@ def test_db_pool_defaults_and_production_overrides(monkeypatch):
 def test_invalid_db_pool_settings_rejected(kwargs):
     with pytest.raises(ValidationError):
         Settings(DB_PASSWORD="pw", JWT_SECRET_KEY="jwt-secret", _env_file=None, **kwargs)
+
+
+def test_s3_http_endpoint_is_rejected_only_in_production():
+    with pytest.raises(ValidationError, match="must use HTTPS in production"):
+        Settings(
+            DB_PASSWORD="pw",
+            JWT_SECRET_KEY="jwt-secret",
+            ENVIRONMENT="production",
+            STORAGE_BACKEND="s3",
+            S3_BUCKET="test-bucket",
+            S3_ENDPOINT_URL="http://storage.internal",
+            _env_file=None,
+        )
+
+    Settings(
+        DB_PASSWORD="pw",
+        JWT_SECRET_KEY="jwt-secret",
+        ENVIRONMENT="development",
+        STORAGE_BACKEND="s3",
+        S3_BUCKET="test-bucket",
+        S3_ENDPOINT_URL="http://localhost:9000",
+        _env_file=None,
+    )
 
 
 def test_app_engine_uses_configured_pool_and_worker_init_disposes_inherited_pool(monkeypatch):
@@ -92,6 +117,12 @@ def test_api_compose_structure_and_isolation():
     assert "ports" not in services["api"]
     assert "depends_on" not in services["api"]
     assert services["prometheus"]["ports"] == ["127.0.0.1:9090:9090"]
+
+
+def test_base_compose_binds_database_and_redis_to_loopback_only():
+    data = yaml.safe_load((BACKEND_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert data["services"]["db"]["ports"] == ["127.0.0.1:5434:5432"]
+    assert data["services"]["redis"]["ports"] == ["127.0.0.1:6379:6379"]
 
 
 # --------------------------------------------------

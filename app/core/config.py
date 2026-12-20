@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import EmailStr
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
@@ -32,6 +33,14 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     FRONTEND_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     GOOGLE_CLIENT_ID: str | None = None
+    SMTP_HOST: str | None = None
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str | None = None
+    SMTP_PASSWORD: str | None = None
+    SMTP_FROM_EMAIL: EmailStr | None = None
+    SMTP_USE_STARTTLS: bool = True
+    SMTP_USE_SSL: bool = False
+    SMTP_TIMEOUT_SECONDS: float = 10.0
 
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_STORAGE_URI: str | None = None
@@ -105,6 +114,8 @@ class Settings(BaseSettings):
             endpoint = self.S3_ENDPOINT_URL.strip()
             if not (endpoint.startswith("https://") or endpoint.startswith("http://")):
                 raise ValueError("S3_ENDPOINT_URL must start with 'http://' or 'https://'.")
+            if self.ENVIRONMENT.strip().lower() == "production" and endpoint.startswith("http://"):
+                raise ValueError("S3_ENDPOINT_URL must use HTTPS in production.")
 
         has_access_key = bool(self.S3_ACCESS_KEY_ID and self.S3_ACCESS_KEY_ID.strip())
         has_secret_key = bool(self.S3_SECRET_ACCESS_KEY and self.S3_SECRET_ACCESS_KEY.strip())
@@ -123,6 +134,22 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_metrics_settings(self) -> "Settings":
+        smtp_configured = any(
+            value is not None
+            for value in (self.SMTP_HOST, self.SMTP_USERNAME, self.SMTP_PASSWORD, self.SMTP_FROM_EMAIL)
+        )
+        if smtp_configured:
+            if not self.SMTP_HOST or not self.SMTP_FROM_EMAIL:
+                raise ValueError("SMTP_HOST and SMTP_FROM_EMAIL are required when SMTP is configured.")
+            if bool(self.SMTP_USERNAME) != bool(self.SMTP_PASSWORD):
+                raise ValueError("SMTP_USERNAME and SMTP_PASSWORD must be set together.")
+            if self.SMTP_USE_STARTTLS == self.SMTP_USE_SSL:
+                raise ValueError("Configure exactly one of SMTP_USE_STARTTLS or SMTP_USE_SSL.")
+            if self.SMTP_PORT < 1 or self.SMTP_PORT > 65535:
+                raise ValueError("SMTP_PORT must be between 1 and 65535.")
+            if self.SMTP_TIMEOUT_SECONDS <= 0:
+                raise ValueError("SMTP_TIMEOUT_SECONDS must be greater than zero.")
+
         if self.METRICS_AUTH_TOKEN is not None and not self.METRICS_AUTH_TOKEN.strip():
             raise ValueError(
                 "METRICS_AUTH_TOKEN must not be empty or whitespace when explicitly configured."
@@ -165,6 +192,10 @@ class Settings(BaseSettings):
     @property
     def COOKIE_SECURE(self) -> bool:
         return self.REFRESH_COOKIE_SECURE or self.ENVIRONMENT.lower() == "production"
+
+    @property
+    def PASSWORD_RESET_EMAIL_ENABLED(self) -> bool:
+        return bool(self.SMTP_HOST and self.SMTP_FROM_EMAIL)
 
     def _build_redis_url(self, db: int) -> str:
         scheme = "rediss" if self.REDIS_SSL else "redis"

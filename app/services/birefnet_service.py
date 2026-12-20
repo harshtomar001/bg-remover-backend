@@ -54,6 +54,7 @@ class BiRefNetService:
             str(MODEL_DIR),
             trust_remote_code=True,
             local_files_only=True,
+            use_safetensors=True,
         )
 
         self.model.to(self.device)

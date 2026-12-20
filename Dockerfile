@@ -32,8 +32,8 @@ COPY requirements.txt ./
 # Install pinned CPU-only PyTorch wheels first so PyPI CUDA wheels are not pulled
 # into the default CPU runtime image, then install the remaining pinned dependencies.
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
-    torch==2.5.1 \
-    torchvision==0.20.1 \
+    torch==2.13.0 \
+    torchvision==0.28.0 \
     && pip install --no-cache-dir -r requirements.txt
 
 # Copy application source, Alembic migrations, and operational scripts.
