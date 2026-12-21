@@ -482,10 +482,16 @@ def test_alembic_migration_upgrade_and_downgrade_on_sqlite(tmp_path, monkeypatch
 
     from sqlalchemy.engine import URL
 
+    sqlite_url = URL.create(drivername="sqlite", database=str(db_file))
     monkeypatch.setattr(
         type(settings),
         "DATABASE_URL",
-        property(lambda _self: URL.create(drivername="sqlite", database=str(db_file))),
+        property(lambda _self: sqlite_url),
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "MIGRATION_DATABASE_URL",
+        property(lambda _self: str(sqlite_url)),
     )
 
     # Create prerequisite tables and stamp at the previous head (a21c90f4e12b)

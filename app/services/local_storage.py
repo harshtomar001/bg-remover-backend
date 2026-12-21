@@ -1,7 +1,8 @@
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
@@ -159,3 +160,22 @@ class LocalFilesystemStorage(StorageInterface):
             raise StorageError("Local storage directory does not exist.")
         if not os.access(root, os.R_OK | os.W_OK | os.X_OK):
             raise StorageError("Local storage directory is not accessible.")
+
+    def list_objects(self, prefix_key: str = "") -> Iterator[tuple[str, datetime]]:
+        root = self.root_dir
+        base = self.resolve_path(prefix_key) if prefix_key else root
+        if not base.exists():
+            return
+        if base.is_file():
+            rel = base.relative_to(root).as_posix()
+            mtime = datetime.fromtimestamp(base.stat().st_mtime, tz=timezone.utc)
+            yield validate_storage_key(rel), mtime
+            return
+        for path in base.rglob("*"):
+            if not path.is_file():
+                continue
+            if path.name.startswith(".upload_") and path.name.endswith(".tmp"):
+                continue
+            rel = path.relative_to(root).as_posix()
+            mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            yield validate_storage_key(rel), mtime

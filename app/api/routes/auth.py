@@ -101,7 +101,19 @@ def forgot_password(
         )
     delivery = request_password_reset(db, str(payload.email))
     if delivery is not None:
-        background_tasks.add_task(deliver_password_reset_email, delivery)
+        broker_url = settings.EFFECTIVE_CELERY_BROKER_URL
+        if broker_url.lower().startswith(("redis://", "rediss://", "unix://")):
+            try:
+                from app.worker.tasks import deliver_password_reset_email_task
+
+                deliver_password_reset_email_task.apply_async(
+                    args=[str(delivery.token_id), delivery.email, delivery.otp],
+                    queue=settings.CELERY_TASK_DEFAULT_QUEUE,
+                )
+            except Exception:
+                background_tasks.add_task(deliver_password_reset_email, delivery)
+        else:
+            background_tasks.add_task(deliver_password_reset_email, delivery)
     return {"message": PASSWORD_RESET_MESSAGE}
 
 

@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
@@ -162,3 +163,7 @@ class StorageInterface(ABC):
     @abstractmethod
     def check_readiness(self) -> None:
         """Perform a lightweight, non-destructive storage readiness check."""
+
+    @abstractmethod
+    def list_objects(self, prefix_key: str = "") -> Iterator[tuple[str, datetime]]:
+        """Yield (logical_storage_key, last_modified_utc) without reading object bytes."""

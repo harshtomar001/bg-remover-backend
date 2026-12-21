@@ -32,6 +32,7 @@ services:
       ENVIRONMENT: production
       REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-true}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1}
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:?METRICS_AUTH_TOKEN is required}
 
   worker:
     environment:

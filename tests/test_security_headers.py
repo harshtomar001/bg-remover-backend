@@ -305,6 +305,7 @@ def test_main_app_unhandled_runtime_error_500_has_security_headers(monkeypatch):
     main_app.add_api_route("/_test_unhandled_500", _raise_unhandled, methods=["GET"])
     try:
         monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+        monkeypatch.setattr(settings, "METRICS_AUTH_TOKEN", "test-metrics-token")
         with TestClient(
             main_app,
             base_url="https://testserver",

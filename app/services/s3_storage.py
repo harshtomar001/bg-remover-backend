@@ -1,4 +1,6 @@
 import logging
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any, BinaryIO
 
 import boto3
@@ -289,3 +291,37 @@ class S3ObjectStorage(StorageInterface):
         except BotoCoreError as exc:
             logger.error("Object storage readiness check failed: %s", type(exc).__name__)
             raise StorageError("Object storage unreachable.") from exc
+
+    def list_objects(self, prefix_key: str = "") -> Iterator[tuple[str, datetime]]:
+        if prefix_key:
+            object_prefix = self.resolve_object_key(prefix_key).rstrip("/") + "/"
+        elif self.prefix:
+            object_prefix = f"{self.prefix}/"
+        else:
+            object_prefix = ""
+
+        seen_keys: set[str] = set()
+        try:
+            paginator = self._client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=object_prefix):
+                for item in page.get("Contents") or []:
+                    raw_key = item.get("Key")
+                    if not raw_key:
+                        continue
+                    logical_key = raw_key
+                    if self.prefix and logical_key.startswith(f"{self.prefix}/"):
+                        logical_key = logical_key[len(self.prefix) + 1 :]
+                    normalized_key = validate_storage_key(logical_key)
+                    if normalized_key in seen_keys:
+                        continue
+                    seen_keys.add(normalized_key)
+                    last_mod = item.get("LastModified")
+                    if isinstance(last_mod, datetime):
+                        if last_mod.tzinfo is None:
+                            last_mod = last_mod.replace(tzinfo=timezone.utc)
+                    else:
+                        last_mod = datetime.now(timezone.utc)
+                    yield normalized_key, last_mod
+        except (ClientError, BotoCoreError) as exc:
+            logger.error("Object storage list_objects failed: %s", type(exc).__name__)
+            raise StorageError("Failed to list objects in storage.") from exc

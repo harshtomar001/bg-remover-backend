@@ -23,7 +23,9 @@ def test_load_model_uses_cpu(service):
 
         with patch(
                 "app.services.inspyrenet_service.MODEL_CHECKPOINT"
-        ) as mock_checkpoint:
+        ) as mock_checkpoint, patch(
+                "app.services.inspyrenet_service.verify_model_artifacts"
+        ):
 
             mock_checkpoint.exists.return_value = True
 

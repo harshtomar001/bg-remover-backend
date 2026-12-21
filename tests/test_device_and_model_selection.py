@@ -123,6 +123,7 @@ def test_default_model_is_inspyrenet():
 )
 def test_model_selection_persisted_in_job(isolated_env, monkeypatch, query_model, expected_model):
     SessionFactory = isolated_env
+    monkeypatch.setattr(settings, "ALLOWED_REMOVAL_MODELS", "inspyrenet,birefnet,birefnet_hr")
     monkeypatch.setattr(
         remove_bg_route.process_background_removal,
         "apply_async",
@@ -186,6 +187,7 @@ def test_worker_loads_once_reuses_and_unloads_on_switch(isolated_env, monkeypatc
         "inspyrenet": _TrackingModel("inspyrenet"),
         "birefnet": _TrackingModel("birefnet"),
     }
+    monkeypatch.setattr(settings, "ALLOWED_REMOVAL_MODELS", "inspyrenet,birefnet,birefnet_hr")
     monkeypatch.setattr(worker_tasks, "_loaded_models", set())
     monkeypatch.setattr(worker_tasks.model_manager, "get_model", lambda name: models[name])
     monkeypatch.setattr(
@@ -219,6 +221,7 @@ def test_worker_loads_once_reuses_and_unloads_on_switch(isolated_env, monkeypatc
 
 def test_worker_device_configuration_error_marks_failed_without_retry(isolated_env, monkeypatch):
     SessionFactory = isolated_env
+    monkeypatch.setattr(settings, "ALLOWED_REMOVAL_MODELS", "inspyrenet,birefnet,birefnet_hr")
     monkeypatch.setattr(worker_tasks, "_loaded_models", set())
     monkeypatch.setattr(settings, "AI_DEVICE", "cuda")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -262,6 +265,7 @@ def test_inspyrenet_service_uses_cuda_when_available(monkeypatch):
 
     monkeypatch.setattr("app.services.inspyrenet_service.Remover", constructor_mock)
     monkeypatch.setattr("app.services.inspyrenet_service.MODEL_CHECKPOINT", MagicMock(exists=lambda: True))
+    monkeypatch.setattr("app.services.inspyrenet_service.verify_model_artifacts", lambda *_a, **_kw: None)
 
     service.load_model()
     assert service.device == "cuda:0"
@@ -303,9 +307,10 @@ def test_birefnet_and_hr_services_move_model_and_inputs_to_cuda(monkeypatch):
         fake_model.return_value = [torch.zeros((1, 1, 8, 8))]
 
         monkeypatch.setattr(
-            f"{module_path}.AutoModelForImageSegmentation.from_pretrained",
+            f"{module_path}.BiRefNet.from_pretrained",
             lambda *_a, **_kw: fake_model,
         )
+        monkeypatch.setattr(f"{module_path}.verify_model_artifacts", lambda *_a, **_kw: None)
         monkeypatch.setattr(f"{module_path}.MODEL_DIR", MagicMock(exists=lambda: True))
 
         service.load_model()
@@ -320,3 +325,96 @@ def test_birefnet_and_hr_services_move_model_and_inputs_to_cuda(monkeypatch):
 
         service.unload_model()
         assert service.model is None
+
+
+def test_disallowed_models_rejected_by_default_and_config_validated(isolated_env, monkeypatch):
+    from pydantic import ValidationError
+    from app.core.config import Settings
+    from app.main import app, create_app
+    from app.models.job_dispatch_outbox import JobDispatchOutbox
+    from app.models.processing_job import ProcessingJob
+
+    assert settings.ALLOWED_REMOVAL_MODEL_LIST == ["inspyrenet"]
+
+    apply_mock = MagicMock(return_value=SimpleNamespace(id="task-allowed"))
+    monkeypatch.setattr(
+        remove_bg_route.process_background_removal,
+        "apply_async",
+        apply_mock,
+    )
+    stage_spy = MagicMock(wraps=remove_bg_route.stage_and_create_job)
+    monkeypatch.setattr(remove_bg_route, "stage_and_create_job", stage_spy)
+
+    with TestClient(app) as client:
+        for blocked in ("birefnet", "birefnet_hr"):
+            res = client.post(
+                f"/api/v1/remove-background?model={blocked}",
+                files={"file": ("test.png", _make_png_bytes(), "image/png")},
+            )
+            assert res.status_code == 400
+            assert "not enabled" in res.json()["detail"]
+
+        # Confirm zero side effects (no staging, no DB job, no outbox row, no Celery dispatch)
+        assert stage_spy.call_count == 0
+        assert apply_mock.call_count == 0
+        with isolated_env() as db:
+            assert db.query(ProcessingJob).count() == 0
+            assert db.query(JobDispatchOutbox).count() == 0
+
+        ok_default = client.post(
+            "/api/v1/remove-background",
+            files={"file": ("test.png", _make_png_bytes(), "image/png")},
+        )
+        assert ok_default.status_code == 202
+        assert stage_spy.call_count == 1
+        assert apply_mock.call_count == 1
+
+    # Verify per-instance app.state.settings consistency
+    custom_settings = Settings(
+        _env_file=None,
+        DB_PASSWORD="pw",
+        JWT_SECRET_KEY="x" * 32,
+        DEFAULT_REMOVAL_MODEL="inspyrenet",
+        ALLOWED_REMOVAL_MODELS=" InSPyReNet , inspyrenet , birefnet ",
+    )
+    assert custom_settings.ALLOWED_REMOVAL_MODEL_LIST == ["inspyrenet", "birefnet"]
+    custom_app = create_app(app_settings=custom_settings)
+    with TestClient(custom_app) as custom_client:
+        res_hr = custom_client.post(
+            "/api/v1/remove-background?model=birefnet_hr",
+            files={"file": ("test.png", _make_png_bytes(), "image/png")},
+        )
+        assert res_hr.status_code == 400
+
+    with pytest.raises(ValidationError, match="DEFAULT_REMOVAL_MODEL"):
+        Settings(
+            _env_file=None,
+            DB_PASSWORD="pw",
+            JWT_SECRET_KEY="x" * 32,
+            DEFAULT_REMOVAL_MODEL="birefnet",
+            ALLOWED_REMOVAL_MODELS="inspyrenet",
+        )
+
+    with pytest.raises(ValidationError, match="ALLOWED_REMOVAL_MODELS"):
+        Settings(
+            _env_file=None,
+            DB_PASSWORD="pw",
+            JWT_SECRET_KEY="x" * 32,
+            ALLOWED_REMOVAL_MODELS="",
+        )
+
+    with pytest.raises(ValidationError, match="empty entries"):
+        Settings(
+            _env_file=None,
+            DB_PASSWORD="pw",
+            JWT_SECRET_KEY="x" * 32,
+            ALLOWED_REMOVAL_MODELS="inspyrenet,,birefnet",
+        )
+
+    with pytest.raises(ValidationError, match="Unsupported model"):
+        Settings(
+            _env_file=None,
+            DB_PASSWORD="pw",
+            JWT_SECRET_KEY="x" * 32,
+            ALLOWED_REMOVAL_MODELS="inspyrenet,unknown_model",
+        )

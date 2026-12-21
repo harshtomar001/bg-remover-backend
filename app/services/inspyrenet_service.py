@@ -6,7 +6,9 @@ import torch
 from PIL import Image
 from transparent_background import Remover
 
+from app.core.config import settings
 from app.core.device import get_device_diagnostics, resolve_torch_device
+from app.services.model_integrity import verify_model_artifacts
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,9 @@ class InSPyReNetService:
             raise FileNotFoundError(
                 f"InSPyReNet checkpoint not found: {MODEL_CHECKPOINT}"
             )
+
+        if settings.MODEL_INTEGRITY_CHECK_ENABLED:
+            verify_model_artifacts("inspyrenet", MODEL_CHECKPOINT.parents[1])
 
         resolved_device = resolve_torch_device()
         self.device = "cuda:0" if resolved_device.type == "cuda" else "cpu"

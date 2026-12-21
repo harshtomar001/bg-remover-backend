@@ -1,0 +1,89 @@
+# Explicit cloud-backed Docker Compose override for Neon PostgreSQL + S3/Backblaze B2 (FE-33)
+# Preserves the default local development stack in docker-compose.yml untouched.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.cloud.yml config --quiet
+#   docker compose -f docker-compose.yml -f docker-compose.cloud.yml up -d
+
+x-cloud-env: &cloud-env
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+  DIRECT_DATABASE_URL: ""
+  STORAGE_BACKEND: s3
+  S3_BUCKET: ${S3_BUCKET:?S3_BUCKET is required}
+  S3_REGION: ${S3_REGION:?S3_REGION is required}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:?S3_ENDPOINT_URL is required}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?S3_ACCESS_KEY_ID is required}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?S3_SECRET_ACCESS_KEY is required}
+  S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
+  S3_PREFIX: ${S3_PREFIX:-}
+  S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-path}
+  FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+
+services:
+  db:
+    profiles: ["local-db"]
+    container_name: !reset null
+    ports: !reset []
+
+  redis:
+    container_name: !reset null
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "everysec",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    ports: !override
+      - "${REDIS_BIND_PORT:-127.0.0.1:6379}:6379"
+
+  api:
+    container_name: !reset null
+    environment:
+      <<: *cloud-env
+    ports: !override
+      - "${API_BIND_PORT:-127.0.0.1:8000}:8000"
+    depends_on: !override
+      redis:
+        condition: service_healthy
+
+  worker:
+    container_name: !reset null
+    command:
+      [
+        "celery",
+        "-A",
+        "app.worker.celery_app",
+        "worker",
+        "--loglevel=info",
+        "--pool=prefork",
+        "--concurrency=1",
+        "-Q",
+        "${CELERY_TASK_DEFAULT_QUEUE:-bg_removal}",
+      ]
+    environment:
+      <<: *cloud-env
+      WORKER_PRELOAD_MODEL: "false"
+    volumes: !override
+      - ./models:/app/models:ro
+      - hf_cache:/app/cache/huggingface
+      - torch_cache:/app/cache/torch
+    depends_on: !override
+      redis:
+        condition: service_healthy
+
+  beat:
+    container_name: !reset null
+    environment:
+      <<: *cloud-env
+    depends_on: !override
+      redis:
+        condition: service_healthy
+
+  frontend:
+    container_name: !reset null
+    ports: !override
+      - "${FRONTEND_BIND_PORT:-127.0.0.1:8080}:8080"

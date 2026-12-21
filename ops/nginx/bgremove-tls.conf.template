@@ -1,0 +1,62 @@
+# Host TLS Reverse-Proxy Template for BGRemove AI (FE-36)
+# Placeholders: replace app.example.com and certificate paths before deployment.
+# Do NOT expose /metrics, PostgreSQL (5432), Redis (6379), or worker metrics (9100) publicly.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name app.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name app.example.com;
+
+    # TLS certificates (provision via Certbot / ACME or managed origin certs)
+    ssl_certificate     /etc/letsencrypt/live/app.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/app.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_timeout 1d;
+    ssl_session_cache   shared:SSL:10m;
+
+    # Upload limit (matches backend 15 MB image limit + multipart overhead)
+    client_max_body_size 20M;
+    server_tokens off;
+
+    # Security headers at TLS edge
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    # Explicitly block public access to Prometheus /metrics; scrape /metrics only
+    # from private loopback/VPC Prometheus with METRICS_AUTH_TOKEN.
+    location = /metrics {
+        return 404;
+    }
+
+    # Route API, auth, users, and images to FastAPI (127.0.0.1:8000) or frontend Nginx (127.0.0.1:8080).
+    # Ensure TRUSTED_PROXY_IPS on FastAPI includes 127.0.0.1 so X-Forwarded-For / X-Forwarded-Proto are trusted.
+    location ~ ^/(api|auth|users|images)(/|$) {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+
+    # Frontend SPA (local Nginx container on 127.0.0.1:8080, or Cloudflare Pages)
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}

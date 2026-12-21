@@ -12,8 +12,11 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.job_dispatch_outbox import JobDispatchOutbox
 from app.models.processing_job import ProcessingJob
 from app.services.image_storage_service import StorageError, delete_image, save_image
+from app.services.maintenance_gate import mark_maintenance_work_pending
+from app.services.storage_coordination import acquire_storage_key_locks
 from app.services.user_service import get_locked_active_user
 
 logger = logging.getLogger(__name__)
@@ -51,6 +54,7 @@ def stage_and_create_job(
     image_bytes: bytes,
     content_type: str,
     model_name: str,
+    request_id: str | None = None,
 ) -> tuple[ProcessingJob, str | None]:
     """
     Stage the validated input image to storage and persist a pending job record.
@@ -75,6 +79,7 @@ def stage_and_create_job(
         token_hash = hash_job_token(raw_token)
         expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.GUEST_JOB_EXPIRE_MINUTES)
 
+    acquire_storage_key_locks(db, [input_key])
     save_image(input_key, image_bytes, content_type=content_type)
 
     try:
@@ -91,6 +96,15 @@ def stage_and_create_job(
             expires_at=expires_at,
         )
         db.add(job)
+        db.flush()
+        db.add(
+            JobDispatchOutbox(
+                job_id=job_id,
+                status="pending",
+                max_attempts=settings.OUTBOX_MAX_ATTEMPTS,
+                request_id=request_id,
+            )
+        )
         db.commit()
         db.refresh(job)
     except Exception:
@@ -108,6 +122,7 @@ def stage_and_create_job(
         "Job created",
         extra={"job_id": str(job.id), "model_name": model_name, "is_guest": user_id is None},
     )
+    mark_maintenance_work_pending()
     return job, raw_token
 
 
@@ -116,8 +131,23 @@ def mark_job_queued(db: Session, job: ProcessingJob, task_id: str) -> Processing
     job.status = "queued"
     job.celery_task_id = task_id
     job.last_enqueued_at = now
+    db.execute(
+        update(JobDispatchOutbox)
+        .where(
+            JobDispatchOutbox.job_id == job.id,
+            JobDispatchOutbox.status.in_(("pending", "dispatching")),
+        )
+        .values(
+            status="delivered",
+            delivered_at=now,
+            last_error=None,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
     db.refresh(job)
+    mark_maintenance_work_pending()
     logger.info(
         "Job queued",
         extra={"job_id": str(job.id), "task_id": task_id, "model_name": job.model_name},
@@ -170,6 +200,7 @@ def complete_claimed_job(
     processed_storage_key: str,
     image_id: UUID | None = None,
     now: datetime | None = None,
+    commit: bool = True,
 ) -> bool:
     """
     Atomically mark a claimed job completed only if this attempt still owns it.
@@ -194,7 +225,8 @@ def complete_claimed_job(
         .execution_options(synchronize_session=False)
     )
     result = db.execute(stmt)
-    db.commit()
+    if commit:
+        db.commit()
     return int(result.rowcount or 0) == 1
 
 
@@ -255,7 +287,10 @@ def requeue_claimed_job_for_retry(
     )
     result = db.execute(stmt)
     db.commit()
-    return int(result.rowcount or 0) == 1
+    ok = int(result.rowcount or 0) == 1
+    if ok:
+        mark_maintenance_work_pending()
+    return ok
 
 
 def cleanup_failed_submission(db: Session, job: ProcessingJob) -> None:
@@ -264,8 +299,17 @@ def cleanup_failed_submission(db: Session, job: ProcessingJob) -> None:
     input file remains.
     """
     input_key = job.input_storage_key
+    acquire_storage_key_locks(db, [input_key])
     try:
         db.delete(job)
+        db.flush()
+        try:
+            delete_image(input_key)
+        except (OSError, StorageError) as exc:
+            logger.warning(
+                "Failed to clean up staged input image after queue failure: %s",
+                type(exc).__name__,
+            )
         db.commit()
     except Exception:
         db.rollback()
@@ -275,13 +319,6 @@ def cleanup_failed_submission(db: Session, job: ProcessingJob) -> None:
             db.commit()
         except Exception:
             db.rollback()
-    try:
-        delete_image(input_key)
-    except (OSError, StorageError) as exc:
-        logger.warning(
-            "Failed to clean up staged input image after queue failure: %s",
-            type(exc).__name__,
-        )
 
 
 def get_authorized_job(
@@ -449,6 +486,14 @@ def cleanup_expired_guest_jobs(db: Session) -> int:
             ProcessingJob.expires_at <= now,
         )
     ).all()
+
+    all_keys = [
+        key
+        for job in expired_jobs
+        for key in (job.input_storage_key, job.processed_storage_key)
+        if key
+    ]
+    acquire_storage_key_locks(db, all_keys)
 
     count = 0
     for job in expired_jobs:

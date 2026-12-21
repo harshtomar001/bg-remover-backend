@@ -10,6 +10,7 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     status,
 )
@@ -60,11 +61,23 @@ FORMAT_CONTENT_TYPES = {
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def remove_background(
+    request: Request,
     file: UploadFile = File(...),
     model: Literal["inspyrenet", "birefnet", "birefnet_hr"] | None = Query(default=None),
     current_user: User | None = Depends(enforce_remove_background_rate_limit),
     db: Session = Depends(get_db),
 ):
+    # --------------------------------------------------
+    # 0. Enforce model allowlist before reading upload
+    # --------------------------------------------------
+    runtime_settings = getattr(request.app.state, "settings", settings)
+    model_name = model or runtime_settings.DEFAULT_REMOVAL_MODEL
+    if model_name not in runtime_settings.ALLOWED_REMOVAL_MODEL_LIST:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Model '{model_name}' is not enabled on this deployment.",
+        )
+
     # --------------------------------------------------
     # 1. Validate uploaded file
     # --------------------------------------------------
@@ -136,7 +149,7 @@ async def remove_background(
     # 2. Stage input image & create durable job record
     # --------------------------------------------------
 
-    model_name = model or settings.DEFAULT_REMOVAL_MODEL
+    request_id = get_request_id()
 
     try:
         job, raw_guest_token = await run_in_threadpool(
@@ -147,6 +160,7 @@ async def remove_background(
             image_bytes=image_bytes,
             content_type=FORMAT_CONTENT_TYPES[image_format],
             model_name=model_name,
+            request_id=request_id,
         )
     except UserUnavailableError as exc:
         raise HTTPException(
@@ -165,7 +179,6 @@ async def remove_background(
     # --------------------------------------------------
 
     try:
-        request_id = get_request_id()
         apply_kwargs: dict[str, object] = {
             "args": [str(job.id)],
             "task_id": str(job.id),

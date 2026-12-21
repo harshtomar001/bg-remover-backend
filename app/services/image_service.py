@@ -16,6 +16,7 @@ from app.services.image_storage_service import (
     read_image,
     save_image,
 )
+from app.services.storage_coordination import acquire_storage_key_locks
 from app.services.user_service import get_locked_active_user
 
 logger = logging.getLogger(__name__)
@@ -30,10 +31,18 @@ def save_completed_image(
         processed_data: bytes,
         content_type: str,
         model_used: str | None = None,
+        *,
+        image_id: UUID | None = None,
+        commit: bool = True,
 ) -> Image:
 
     get_locked_active_user(db, user_id)
-    image_id = uuid.uuid4()
+    if image_id is not None:
+        existing_image = db.get(Image, image_id)
+        if existing_image is not None and existing_image.user_id == user_id:
+            return existing_image
+
+    resolved_image_id = image_id or uuid.uuid4()
 
     extension = Path(original_filename).suffix.lower()
 
@@ -42,12 +51,14 @@ def save_completed_image(
 
     base_key = f"users/{user_id}"
 
-    original_key = f"{base_key}/originals/{image_id}{extension}"
-    processed_key = f"{base_key}/processed/{image_id}.png"
+    original_key = f"{base_key}/originals/{resolved_image_id}{extension}"
+    processed_key = f"{base_key}/processed/{resolved_image_id}.png"
 
     saved_keys = []
 
     try:
+        acquire_storage_key_locks(db, [original_key, processed_key])
+
         # Save original image
         save_image(original_key, original_data)
         saved_keys.append(original_key)
@@ -58,7 +69,7 @@ def save_completed_image(
 
         # Create database record
         image = Image(
-            id=image_id,
+            id=resolved_image_id,
             user_id=user_id,
             original_filename=original_filename,
             original_storage_key=original_key,
@@ -70,8 +81,11 @@ def save_completed_image(
         )
 
         db.add(image)
-        db.commit()
-        db.refresh(image)
+        if commit:
+            db.commit()
+            db.refresh(image)
+        else:
+            db.flush()
 
         return image
 
@@ -116,18 +130,15 @@ def delete_user_image(
         return False
 
     storage_keys = [
-        image.original_storage_key,
-        image.processed_storage_key,
+        k for k in (image.original_storage_key, image.processed_storage_key) if k
     ]
 
-    # Delete stored objects before committing DB deletion so database records
-    # do not falsely indicate deletion if object storage fails.
-    for storage_key in storage_keys:
-        if storage_key:
-            delete_image(storage_key)
-
-    # Remove the database record.
+    # Acquire per-object advisory locks in canonical order, delete stored objects,
+    # and commit DB deletion in the same transaction.
     try:
+        acquire_storage_key_locks(db, storage_keys)
+        for storage_key in storage_keys:
+            delete_image(storage_key)
         db.delete(image)
         db.commit()
     except Exception:

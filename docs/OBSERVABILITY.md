@@ -99,3 +99,33 @@ Because the FastAPI `api` service and Celery `worker` service run in **separate 
 ## 6. Known Limitations
 - Application telemetry (`/metrics`, structured JSON logs, `/health`, `/ready`, `X-Request-ID`) is implemented and locally tested, while hosted Prometheus/Grafana dashboards, log-collector pipelines, and external alert delivery remain deferred to infrastructure provisioning (`TASK-OPS-05`).
 - Host-level CPU/RAM metrics require a host/container exporter (such as `cAdvisor` or `node_exporter`) when deployed.
+
+## Idle-Efficient Metrics & Probes (FE-21 / FE-22)
+
+- **Job DB Metrics State (`bgremove_jobs_metrics_state`):**
+  - `1`: `collect_runtime_metrics()` freshly queried PostgreSQL (`bgremove_jobs_processing_current` and `bgremove_oldest_queued_job_age_seconds` are live values, and `bgremove_jobs_metrics_last_success_timestamp_seconds` is updated).
+  - `0`: Database query was skipped because the Redis idle maintenance gate indicated no active/queued/guest jobs (gauges retain their last known value rather than fabricating `0`).
+  - `-1`: Database query failed (`bgremove_db_errors_total` incremented; gauges are not overwritten with `0`).
+- **Liveness vs. Readiness Probes:**
+  - Use `GET /health` for routine container/platform liveness and uptime checks; it does **not** query PostgreSQL, Redis, or storage and allows Neon PostgreSQL to scale to zero.
+  - Reserve `GET /ready` for deliberate deployment/readiness verification; it runs a bounded `SELECT 1` against PostgreSQL, pings Redis, and checks storage.
+
+## Transactional Outbox & Bounded Safety Audit (FE-23 / FE-24)
+
+- **Outbox Metrics:**
+  - `bgremove_outbox_events_pending`, `bgremove_outbox_events_dispatching`, `bgremove_outbox_events_failed`, `bgremove_outbox_oldest_pending_age_seconds`, and `bgremove_stale_queued_jobs_oldest_age_seconds` are refreshed only when `bgremove_jobs_metrics_state == 1` (never fabricated as `0` while idle or on DB error).
+  - Worker metrics expose `bgremove_outbox_dispatch_attempts_total{outcome="delivered|retry|failed"}` and `bgremove_outbox_recovered_total`.
+- **Bounded Crash-Recovery Trade-Off (`IDLE_OUTBOX_SAFETY_AUDIT_INTERVAL_SECONDS`):**
+  - Default `3600` seconds (1 hour): guarantees that even if an API process crashes after PostgreSQL commit and before writing the Redis work-pending key without restarting, Beat performs 1 bounded recovery sweep every hour (**24 wake-ups/24h**, **720 wake-ups/30 days** vs. 43,200/30 days with 60s polling).
+  - Set `IDLE_OUTBOX_SAFETY_AUDIT_INTERVAL_SECONDS=0` for strict zero-wake-up idle mode (relying on API/Worker/Beat startup hooks and Redis key-loss detection).
+
+## Operator Recovery Runbook (FE-24)
+
+- **Detecting stuck or failed work:** Query Prometheus for `bgremove_outbox_events_failed > 0`, `bgremove_outbox_oldest_pending_age_seconds > 300`, or `bgremove_stale_queued_jobs_oldest_age_seconds > 300`.
+- **Distinguishing dispatch vs. inference failures:**
+  - `job_dispatch_outbox.status == 'failed'` with `processing_jobs.status == 'failed'` and `attempts == 0` on `processing_jobs` indicates broker dispatch exhaustion.
+  - `job_dispatch_outbox.status == 'delivered'` with `processing_jobs.status == 'failed'` and `processing_jobs.attempts >= 1` indicates worker inference/processing exhaustion.
+- **Safely inspecting and recovering an eligible failed event:** Inspect `job_dispatch_outbox` (`status = 'failed'`) and verify the parent `processing_jobs` row is not expired (`expires_at IS NULL OR expires_at > now()`) and its input object still exists in storage. Reset `processing_jobs.status = 'pending'`, `completed_at = NULL`, `error_message = NULL` and `job_dispatch_outbox.status = 'pending'`, `attempts = 0`, `next_attempt_at = now()`, then call `mark_maintenance_work_pending()` (never expose an unauthenticated HTTP recovery endpoint).
+- **Expected recovery delays:**
+  - Redis message loss while `queued`: recovered by `reconcile-stale-queued-jobs` after `QUEUED_JOB_RECONCILE_GRACE_SECONDS` (`120s`) + up to `60s` Beat interval (~`120s–180s`).
+  - Worker offline: job stays safely `queued` until a worker comes online or `STALE_JOB_TIMEOUT_SECONDS` (`600s`) / `reconcile` replays it.

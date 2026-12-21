@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import hmac
 import logging
 
-from fastapi import FastAPI, Header, HTTPException, Response, status
+from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST
@@ -33,43 +33,81 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting AI Background Remover API server", extra={"event": "api_startup"})
+    app_settings = getattr(app.state, "settings", settings)
+    app_settings.validate_production_readiness()
+    if app_settings.API_STARTUP_OUTBOX_RECONCILE_ENABLED:
+        try:
+            from app.services.maintenance_gate import mark_maintenance_work_pending
+
+            mark_maintenance_work_pending()
+        except Exception as exc:
+            logger.warning(
+                "API startup gate signalling skipped: %s",
+                type(exc).__name__,
+                extra={"event": "api_startup_gate_warning"},
+            )
     yield
     logger.info("Shutting down AI Background Remover API server", extra={"event": "api_shutdown"})
 
 
-app = FastAPI(
-    title="AI Background Remover API",
-    description="Backend API for AI-powered background removal.",
-    version="0.1.0",
-    lifespan=lifespan,
-)
+def create_app(app_settings=None) -> FastAPI:
+    active_settings = app_settings or settings
+    docs_enabled = active_settings.API_DOCS_ENABLED
+    application = FastAPI(
+        title="AI Background Remover API",
+        description="Backend API for AI-powered background removal.",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
+    application.state.settings = active_settings
+    application.state.limiter = limiter
+    application.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=active_settings.FRONTEND_ORIGIN_LIST,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Image-ID", "X-Request-ID"],
+    )
+    application.add_middleware(ObservabilityMiddleware)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.FRONTEND_ORIGIN_LIST,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["X-Image-ID", "X-Request-ID"],
-)
-app.add_middleware(ObservabilityMiddleware)
+    # Register at the outer ASGI boundary so security headers are applied to
+    # CORS responses, exception handlers, and ServerErrorMiddleware 500 responses.
+    install_security_headers(application)
 
-# Register at the outer ASGI boundary so security headers are applied to
-# CORS responses, exception handlers, and ServerErrorMiddleware 500 responses.
-install_security_headers(app)
+    application.add_api_route("/", home, methods=["GET"])
+    application.add_api_route("/health", health_check, methods=["GET"])
+    application.add_api_route("/ready", readiness_check, methods=["GET"])
+    application.add_api_route("/metrics", metrics_endpoint, methods=["GET"], include_in_schema=False)
+
+    application.include_router(
+        remove_background_router,
+        prefix="/api/v1",
+        tags=["Background Removal"],
+    )
+    application.include_router(
+        jobs_router,
+        prefix="/api/v1",
+        tags=["Jobs"],
+    )
+
+    application.include_router(auth_router)
+    application.include_router(users_router)
+    application.include_router(images_router)
+    return application
 
 
-@app.get("/")
 def home():
     return {
         "message": "AI Background Remover backend is running!"
     }
 
 
-@app.get("/health")
 def health_check():
     """Lightweight process liveness probe (does not query DB/Redis or load AI models)."""
     return {
@@ -105,7 +143,6 @@ def _check_database_readiness(timeout_seconds: float = 2.0) -> str:
         executor.shutdown(wait=False, cancel_futures=True)
 
 
-@app.get("/ready")
 def readiness_check():
     """Readiness probe verifying PostgreSQL, Redis, and storage availability."""
     checks: dict[str, str] = {}
@@ -141,19 +178,27 @@ def readiness_check():
     return {"status": "ready", "checks": checks}
 
 
-@app.get("/metrics", include_in_schema=False)
-def metrics_endpoint(authorization: str | None = Header(default=None)):
+def metrics_endpoint(request: Request, authorization: str | None = Header(default=None)):
     """Prometheus-compatible operational metrics endpoint."""
-    if not settings.METRICS_ENABLED:
+    app_settings = getattr(request.app.state, "settings", settings)
+    if not app_settings.METRICS_ENABLED:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
 
-    if settings.METRICS_AUTH_TOKEN is not None:
-        if not settings.METRICS_AUTH_TOKEN.strip():
+    if app_settings.IS_PRODUCTION and (
+        app_settings.METRICS_AUTH_TOKEN is None or not app_settings.METRICS_AUTH_TOKEN.strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Metrics authentication is required in production.",
+        )
+
+    if app_settings.METRICS_AUTH_TOKEN is not None:
+        if not app_settings.METRICS_AUTH_TOKEN.strip():
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Metrics authentication is misconfigured.",
             )
-        expected = f"Bearer {settings.METRICS_AUTH_TOKEN}"
+        expected = f"Bearer {app_settings.METRICS_AUTH_TOKEN}"
         if not authorization or not hmac.compare_digest(authorization, expected):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -164,17 +209,4 @@ def metrics_endpoint(authorization: str | None = Header(default=None)):
     return Response(content=payload, media_type=CONTENT_TYPE_LATEST)
 
 
-app.include_router(
-    remove_background_router,
-    prefix="/api/v1",
-    tags=["Background Removal"],
-)
-app.include_router(
-    jobs_router,
-    prefix="/api/v1",
-    tags=["Jobs"],
-)
-
-app.include_router(auth_router)
-app.include_router(users_router)
-app.include_router(images_router)
+app = create_app()

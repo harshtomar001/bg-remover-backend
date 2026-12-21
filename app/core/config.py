@@ -2,10 +2,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import EmailStr
-from pydantic import model_validator
+from pydantic import EmailStr, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
 
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -16,9 +15,14 @@ class Settings(BaseSettings):
     DB_PORT: int = 5434
     DB_NAME: str = "bg_remover"
     DB_USER: str = "postgres"
-    DB_PASSWORD: str
+    DB_PASSWORD: str = ""
+    DATABASE_URL_OVERRIDE: str | None = Field(default=None, validation_alias="DATABASE_URL")
+    DIRECT_DATABASE_URL: str | None = None
     DB_POOL_SIZE: int = 5
     DB_MAX_OVERFLOW: int = 10
+    DB_POOL_RECYCLE: int = 300
+    DB_CONNECT_TIMEOUT_SECONDS: int = 5
+    DB_USE_PGBOUNCER: bool = False
     DB_SSL_MODE: Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] | None = None
     DB_SSL_ROOT_CERT: str | None = None
 
@@ -62,7 +66,9 @@ class Settings(BaseSettings):
     CELERY_WORKER_CONCURRENCY: int = 1
     WORKER_PRELOAD_MODEL: bool = True
     DEFAULT_REMOVAL_MODEL: Literal["inspyrenet", "birefnet", "birefnet_hr"] = "inspyrenet"
+    ALLOWED_REMOVAL_MODELS: str = "inspyrenet"
     AI_DEVICE: Literal["auto", "cpu", "cuda"] = "auto"
+    MODEL_INTEGRITY_CHECK_ENABLED: bool = True
     GUEST_JOB_EXPIRE_MINUTES: int = 60
     STALE_JOB_TIMEOUT_SECONDS: int = 600
     STALE_JOB_RECOVERY_INTERVAL_SECONDS: int = 300
@@ -70,6 +76,17 @@ class Settings(BaseSettings):
     QUEUED_JOB_RECONCILE_INTERVAL_SECONDS: int = 60
     QUEUED_JOB_RECONCILE_BATCH_SIZE: int = 50
     GUEST_CLEANUP_INTERVAL_SECONDS: int = 900
+    IDLE_MAINTENANCE_GATE_ENABLED: bool = True
+    IDLE_OUTBOX_SAFETY_AUDIT_INTERVAL_SECONDS: int = 3600
+    API_STARTUP_OUTBOX_RECONCILE_ENABLED: bool = True
+    OUTBOX_MAX_ATTEMPTS: int = 5
+    OUTBOX_CLAIM_TIMEOUT_SECONDS: int = 120
+    OUTBOX_BACKOFF_BASE_SECONDS: int = 15
+    OUTBOX_BACKOFF_MAX_SECONDS: int = 300
+    OUTBOX_DISPATCH_BATCH_SIZE: int = 50
+    ORPHAN_STORAGE_CLEANUP_ENABLED: bool = False
+    ORPHAN_STORAGE_CLEANUP_GRACE_SECONDS: int = 3600
+    ORPHAN_STORAGE_CLEANUP_BATCH_SIZE: int = 200
     CELERY_BEAT_TIMEZONE: str = "UTC"
 
     STORAGE_BACKEND: Literal["local", "s3"] = "local"
@@ -90,6 +107,7 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: Literal["json", "text"] = "json"
     SERVICE_NAME: str = "bgremove-api"
+    ENABLE_API_DOCS_IN_PRODUCTION: bool = False
     METRICS_ENABLED: bool = True
     METRICS_AUTH_TOKEN: str | None = None
     WORKER_METRICS_ENABLED: bool = True
@@ -161,15 +179,45 @@ class Settings(BaseSettings):
             raise ValueError("QUEUED_JOB_RECONCILE_INTERVAL_SECONDS must be at least 1.")
         if self.QUEUED_JOB_RECONCILE_BATCH_SIZE < 1:
             raise ValueError("QUEUED_JOB_RECONCILE_BATCH_SIZE must be at least 1.")
+        if not self.DATABASE_URL_OVERRIDE and not self.DB_PASSWORD:
+            raise ValueError("Either DB_PASSWORD or DATABASE_URL must be configured.")
         if self.DB_POOL_SIZE < 1:
             raise ValueError("DB_POOL_SIZE must be at least 1.")
         if self.DB_MAX_OVERFLOW < 0:
             raise ValueError("DB_MAX_OVERFLOW must be 0 or greater.")
+        valid_models = {"inspyrenet", "birefnet", "birefnet_hr"}
+        raw_parts = self.ALLOWED_REMOVAL_MODELS.split(",")
+        if self.ALLOWED_REMOVAL_MODELS.strip() and any(not p.strip() for p in raw_parts):
+            raise ValueError("ALLOWED_REMOVAL_MODELS must not contain empty entries.")
+        allowed_models = self.ALLOWED_REMOVAL_MODEL_LIST
+        if not allowed_models:
+            raise ValueError("ALLOWED_REMOVAL_MODELS must include at least one model.")
+        invalid_allowed = [m for m in allowed_models if m not in valid_models]
+        if invalid_allowed:
+            raise ValueError(f"Unsupported model(s) in ALLOWED_REMOVAL_MODELS: {', '.join(invalid_allowed)}")
+        if self.DEFAULT_REMOVAL_MODEL not in allowed_models:
+            raise ValueError("DEFAULT_REMOVAL_MODEL must be included in ALLOWED_REMOVAL_MODELS.")
+
+        if self.ENVIRONMENT.lower() == "production" and not self.MODEL_INTEGRITY_CHECK_ENABLED:
+            raise ValueError(
+                "MODEL_INTEGRITY_CHECK_ENABLED cannot be disabled when ENVIRONMENT='production'."
+            )
 
         return self
 
+    @staticmethod
+    def _normalize_pg_url(raw: str) -> str:
+        cleaned = raw.strip()
+        if cleaned.startswith("postgres://"):
+            return "postgresql+psycopg://" + cleaned[len("postgres://") :]
+        if cleaned.startswith("postgresql://"):
+            return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
+        return cleaned
+
     @property
-    def DATABASE_URL(self) -> URL:
+    def DATABASE_URL(self) -> URL | str:
+        if self.DATABASE_URL_OVERRIDE and self.DATABASE_URL_OVERRIDE.strip():
+            return self._normalize_pg_url(self.DATABASE_URL_OVERRIDE)
         query: dict[str, str] = {}
         if self.DB_SSL_MODE:
             query["sslmode"] = self.DB_SSL_MODE
@@ -184,6 +232,46 @@ class Settings(BaseSettings):
             database=self.DB_NAME,
             query=query,
         )
+
+    @property
+    def MIGRATION_DATABASE_URL(self) -> URL | str:
+        if self.DIRECT_DATABASE_URL and self.DIRECT_DATABASE_URL.strip():
+            return self._normalize_pg_url(self.DIRECT_DATABASE_URL)
+        return self.DATABASE_URL
+
+    @property
+    def IS_POOLED_DB(self) -> bool:
+        if self.DB_USE_PGBOUNCER:
+            return True
+        try:
+            host = make_url(self.DATABASE_URL).host or ""
+        except Exception:
+            host = ""
+        return "-pooler." in host
+
+    @property
+    def ALLOWED_REMOVAL_MODEL_LIST(self) -> list[str]:
+        return list(dict.fromkeys(m.strip().lower() for m in self.ALLOWED_REMOVAL_MODELS.split(",") if m.strip()))
+
+    @property
+    def IS_PRODUCTION(self) -> bool:
+        return self.ENVIRONMENT.strip().lower() == "production"
+
+    @property
+    def API_DOCS_ENABLED(self) -> bool:
+        return (not self.IS_PRODUCTION) or self.ENABLE_API_DOCS_IN_PRODUCTION
+
+    def validate_production_readiness(self) -> None:
+        """Fail closed on critical missing or insecure settings when ENVIRONMENT='production'."""
+        if not self.IS_PRODUCTION:
+            return
+        if self.METRICS_ENABLED and (not self.METRICS_AUTH_TOKEN or not self.METRICS_AUTH_TOKEN.strip()):
+            raise ValueError("METRICS_AUTH_TOKEN is required when ENVIRONMENT='production' and METRICS_ENABLED=True.")
+        jwt_secret = (self.JWT_SECRET_KEY or "").strip()
+        if len(jwt_secret) < 32 or "change-me" in jwt_secret.lower():
+            raise ValueError("JWT_SECRET_KEY must be a strong non-placeholder secret (>= 32 chars) in production.")
+        if "*" in self.FRONTEND_ORIGIN_LIST:
+            raise ValueError("FRONTEND_ORIGINS must not contain wildcard '*' in production.")
 
     @property
     def FRONTEND_ORIGIN_LIST(self) -> list[str]:

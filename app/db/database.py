@@ -4,13 +4,20 @@ from sqlalchemy.orm import sessionmaker, DeclarativeBase
 from app.core.config import settings
 
 
-# SQLAlchemy database engine (3s TCP connect_timeout bounds dead-host hangs)
+_connect_args: dict[str, object] = {
+    "connect_timeout": settings.DB_CONNECT_TIMEOUT_SECONDS,
+}
+if settings.IS_POOLED_DB:
+    _connect_args["prepare_threshold"] = None
+
+# SQLAlchemy database engine (pool_pre_ping + pool_recycle handle Neon cold-start reconnects)
 engine = create_engine(
     settings.DATABASE_URL,
     pool_pre_ping=True,
     pool_size=settings.DB_POOL_SIZE,
     max_overflow=settings.DB_MAX_OVERFLOW,
-    connect_args={"connect_timeout": 3},
+    pool_recycle=settings.DB_POOL_RECYCLE,
+    connect_args=_connect_args,
     echo=False,
 )
 

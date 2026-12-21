@@ -10,6 +10,7 @@ from sqlalchemy import func, select, text
 
 from app.core.config import settings
 from app.db.database import SessionLocal, engine
+from app.models.job_dispatch_outbox import JobDispatchOutbox
 from app.models.processing_job import ProcessingJob
 from app.services.image_storage_service import STORAGE_ROOT
 
@@ -151,6 +152,61 @@ OLDEST_QUEUED_JOB_AGE_SECONDS = Gauge(
     registry=METRICS_REGISTRY,
 )
 
+JOBS_METRICS_STATE = Gauge(
+    "bgremove_jobs_metrics_state",
+    "State of job DB metrics collection (1=fresh, 0=skipped_idle, -1=db_error).",
+    registry=METRICS_REGISTRY,
+)
+
+JOBS_METRICS_LAST_SUCCESS_TIMESTAMP = Gauge(
+    "bgremove_jobs_metrics_last_success_timestamp_seconds",
+    "Unix timestamp of the last fresh DB job metrics collection.",
+    registry=METRICS_REGISTRY,
+)
+
+OUTBOX_EVENTS_PENDING = Gauge(
+    "bgremove_outbox_events_pending",
+    "Current number of pending outbox events.",
+    registry=METRICS_REGISTRY,
+)
+
+OUTBOX_EVENTS_DISPATCHING = Gauge(
+    "bgremove_outbox_events_dispatching",
+    "Current number of claimed/dispatching outbox events.",
+    registry=METRICS_REGISTRY,
+)
+
+OUTBOX_EVENTS_FAILED = Gauge(
+    "bgremove_outbox_events_failed",
+    "Current number of permanently failed outbox events.",
+    registry=METRICS_REGISTRY,
+)
+
+OUTBOX_OLDEST_PENDING_AGE_SECONDS = Gauge(
+    "bgremove_outbox_oldest_pending_age_seconds",
+    "Age in seconds of the oldest pending or dispatching outbox event.",
+    registry=METRICS_REGISTRY,
+)
+
+STALE_QUEUED_JOBS_OLDEST_AGE_SECONDS = Gauge(
+    "bgremove_stale_queued_jobs_oldest_age_seconds",
+    "Age in seconds of the oldest queued job exceeding the reconciliation grace window.",
+    registry=METRICS_REGISTRY,
+)
+
+OUTBOX_DISPATCH_ATTEMPTS_TOTAL = Counter(
+    "bgremove_outbox_dispatch_attempts_total",
+    "Total outbox dispatch attempts by outcome.",
+    ["outcome"],
+    registry=WORKER_METRICS_REGISTRY,
+)
+
+OUTBOX_RECOVERED_TOTAL = Counter(
+    "bgremove_outbox_recovered_total",
+    "Total stranded outbox events recovered by relay.",
+    registry=WORKER_METRICS_REGISTRY,
+)
+
 DB_POOL_SIZE = Gauge(
     "bgremove_db_pool_size",
     "Configured SQLAlchemy connection pool size.",
@@ -225,7 +281,14 @@ def collect_runtime_metrics() -> None:
     except Exception:
         DB_ERRORS_TOTAL.inc()
 
-    # 2. Oldest queued job & active processing count
+    # 2. Oldest queued job & active processing count (skip DB when idle gate is clear)
+    from app.services.maintenance_gate import should_run_maintenance_db_check
+
+    if not should_run_maintenance_db_check():
+        # Preserve last known gauge values instead of fabricating 0.0, and mark state=0 (skipped_idle).
+        JOBS_METRICS_STATE.set(0.0)
+        return
+
     db = None
     try:
         db = SessionLocal()
@@ -247,8 +310,63 @@ def collect_runtime_metrics() -> None:
             OLDEST_QUEUED_JOB_AGE_SECONDS.set(age)
         else:
             OLDEST_QUEUED_JOB_AGE_SECONDS.set(0.0)
+
+        outbox_pending = db.scalar(
+            select(func.count())
+            .select_from(JobDispatchOutbox)
+            .where(JobDispatchOutbox.status == "pending")
+        ) or 0
+        OUTBOX_EVENTS_PENDING.set(float(outbox_pending))
+
+        outbox_dispatching = db.scalar(
+            select(func.count())
+            .select_from(JobDispatchOutbox)
+            .where(JobDispatchOutbox.status == "dispatching")
+        ) or 0
+        OUTBOX_EVENTS_DISPATCHING.set(float(outbox_dispatching))
+
+        outbox_failed = db.scalar(
+            select(func.count())
+            .select_from(JobDispatchOutbox)
+            .where(JobDispatchOutbox.status == "failed")
+        ) or 0
+        OUTBOX_EVENTS_FAILED.set(float(outbox_failed))
+
+        oldest_outbox_created = db.scalar(
+            select(func.min(JobDispatchOutbox.created_at)).where(
+                JobDispatchOutbox.status.in_(("pending", "dispatching"))
+            )
+        )
+        if oldest_outbox_created is not None:
+            if oldest_outbox_created.tzinfo is None:
+                oldest_outbox_created = oldest_outbox_created.replace(tzinfo=timezone.utc)
+            outbox_age = max(0.0, (datetime.now(timezone.utc) - oldest_outbox_created).total_seconds())
+            OUTBOX_OLDEST_PENDING_AGE_SECONDS.set(outbox_age)
+        else:
+            OUTBOX_OLDEST_PENDING_AGE_SECONDS.set(0.0)
+
+        oldest_stale_queued = db.scalar(
+            select(func.min(ProcessingJob.last_enqueued_at)).where(
+                ProcessingJob.status == "queued",
+                ProcessingJob.last_enqueued_at.is_not(None),
+            )
+        )
+        if oldest_stale_queued is not None:
+            if oldest_stale_queued.tzinfo is None:
+                oldest_stale_queued = oldest_stale_queued.replace(tzinfo=timezone.utc)
+            queued_age = max(0.0, (datetime.now(timezone.utc) - oldest_stale_queued).total_seconds())
+            if queued_age >= settings.QUEUED_JOB_RECONCILE_GRACE_SECONDS:
+                STALE_QUEUED_JOBS_OLDEST_AGE_SECONDS.set(queued_age)
+            else:
+                STALE_QUEUED_JOBS_OLDEST_AGE_SECONDS.set(0.0)
+        else:
+            STALE_QUEUED_JOBS_OLDEST_AGE_SECONDS.set(0.0)
+
+        JOBS_METRICS_STATE.set(1.0)
+        JOBS_METRICS_LAST_SUCCESS_TIMESTAMP.set(time.time())
     except Exception:
         DB_ERRORS_TOTAL.inc()
+        JOBS_METRICS_STATE.set(-1.0)
     finally:
         if db is not None:
             db.close()

@@ -6,7 +6,7 @@ from io import BytesIO
 from uuid import UUID
 
 from celery.exceptions import SoftTimeLimitExceeded
-from celery.signals import worker_process_init, worker_process_shutdown, worker_ready
+from celery.signals import beat_init, worker_process_init, worker_process_shutdown, worker_ready
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import select
 
@@ -30,6 +30,7 @@ from app.core.metrics import (
     stop_worker_metrics_server,
 )
 from app.db.database import SessionLocal, engine
+from app.models.image import Image as ImageModel
 from app.models.processing_job import ProcessingJob
 from app.services.image_service import save_completed_image
 from app.services.image_storage_service import StorageError, delete_image, read_image, save_image
@@ -43,6 +44,14 @@ from app.services.job_service import (
     recover_stale_processing_jobs,
     requeue_claimed_job_for_retry,
 )
+from app.services.maintenance_gate import (
+    capture_maintenance_gate_token,
+    clear_maintenance_work_if_idle,
+    mark_maintenance_work_pending,
+    should_run_maintenance_db_check,
+)
+from app.services.outbox_service import dispatch_pending_outbox_events
+from app.services.storage_coordination import acquire_storage_key_locks
 from app.services.model_registry import model_manager
 from app.worker.celery_app import celery_app
 
@@ -122,6 +131,15 @@ def _shutdown_worker_metrics_on_process_exit(**_kwargs) -> None:
 
 @worker_ready.connect
 def _log_worker_ready(**_kwargs) -> None:
+    # Ensure any jobs stranded before worker startup/restart are verified once.
+    try:
+        mark_maintenance_work_pending()
+    except Exception as exc:
+        logger.warning(
+            "Worker ready gate signalling skipped: %s",
+            type(exc).__name__,
+            extra={"event": "worker_ready_gate_warning"},
+        )
     if not settings.WORKER_PRELOAD_MODEL:
         logger.info("Celery worker ready (model preload disabled)")
         return
@@ -132,6 +150,19 @@ def _log_worker_ready(**_kwargs) -> None:
         logger.exception(
             "Worker ready hook failed while ensuring model is loaded",
             extra={"model_name": settings.DEFAULT_REMOVAL_MODEL},
+        )
+
+
+@beat_init.connect
+def _mark_gate_on_beat_init(**_kwargs) -> None:
+    # Ensure any jobs stranded before Beat/Redis startup/restart are verified once.
+    try:
+        mark_maintenance_work_pending()
+    except Exception as exc:
+        logger.warning(
+            "Beat init gate signalling skipped: %s",
+            type(exc).__name__,
+            extra={"event": "beat_init_gate_warning"},
         )
 
 
@@ -252,6 +283,7 @@ def process_background_removal(self, job_id: str) -> dict[str, str]:
             if job.user_id is not None:
                 image_id = job.image_id
                 processed_key = job.processed_storage_key
+                created_image_keys: tuple[str, str] | None = None
                 if image_id is None:
                     saved_image = save_completed_image(
                         db,
@@ -261,17 +293,35 @@ def process_background_removal(self, job_id: str) -> dict[str, str]:
                         output_bytes,
                         job.content_type,
                         job.model_name,
+                        image_id=job.id,
+                        commit=False,
                     )
                     image_id = saved_image.id
                     processed_key = saved_image.processed_storage_key
+                    created_image_keys = (
+                        saved_image.original_storage_key,
+                        saved_image.processed_storage_key,
+                    )
                 completed_ok = complete_claimed_job(
                     db,
                     job_id=job_uuid,
                     claimed_attempt=claimed_attempt,
                     processed_storage_key=processed_key or "",
                     image_id=image_id,
+                    commit=False,
                 )
                 if not completed_ok:
+                    db.rollback()
+                    if created_image_keys is not None and db.get(ImageModel, image_id) is None:
+                        for key in created_image_keys:
+                            try:
+                                delete_image(key)
+                            except (OSError, StorageError) as exc:
+                                logger.warning(
+                                    "Failed to clean up stale-attempt image object: %s",
+                                    type(exc).__name__,
+                                    extra={"event": "stale_image_cleanup_failed", "job_id": job_id},
+                                )
                     JOB_CLAIM_CONFLICTS_TOTAL.inc()
                     logger.warning(
                         "Stale worker attempt ignored on completion",
@@ -283,6 +333,17 @@ def process_background_removal(self, job_id: str) -> dict[str, str]:
                     )
                     return {"status": "stale_attempt_ignored", "job_id": job_id}
                 try:
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    if created_image_keys is not None and db.get(ImageModel, image_id) is None:
+                        for key in created_image_keys:
+                            try:
+                                delete_image(key)
+                            except (OSError, StorageError):
+                                pass
+                    raise
+                try:
                     delete_image(job.input_storage_key)
                 except (OSError, StorageError) as exc:
                     logger.warning(
@@ -292,6 +353,7 @@ def process_background_removal(self, job_id: str) -> dict[str, str]:
                     )
             else:
                 processed_key = f"guests/{job.id}/processed.png"
+                acquire_storage_key_locks(db, [processed_key])
                 save_image(processed_key, output_bytes, content_type="image/png")
                 completed_ok = complete_claimed_job(
                     db,
@@ -448,11 +510,16 @@ def process_background_removal(self, job_id: str) -> dict[str, str]:
 @celery_app.task(bind=True, name="app.worker.tasks.recover_stale_jobs_task")
 def recover_stale_jobs_task(self) -> dict[str, int]:
     """Periodic maintenance task to fail jobs stuck in 'processing'."""
+    if not should_run_maintenance_db_check():
+        return {"recovered": 0, "skipped_idle": 1}
+
+    gate_token = capture_maintenance_gate_token()
     celery_task_id = str(getattr(getattr(self, "request", None), "id", None) or "beat-recover")
     set_job_context(request_id=f"beat-{celery_task_id}", task_id=celery_task_id)
     db = SessionLocal()
     try:
         recovered = recover_stale_processing_jobs(db)
+        clear_maintenance_work_if_idle(db, expected_token=gate_token)
         logger.info(
             "Stale job recovery completed",
             extra={"event": "stale_jobs_recovered", "recovered_count": recovered},
@@ -470,11 +537,23 @@ def recover_stale_jobs_task(self) -> dict[str, int]:
 @celery_app.task(bind=True, name="app.worker.tasks.reconcile_stale_queued_jobs_task")
 def reconcile_stale_queued_jobs_task(self) -> dict[str, int]:
     """Periodic maintenance task to republish stranded queued jobs."""
+    if not should_run_maintenance_db_check():
+        return {"examined": 0, "eligible": 0, "republished": 0, "publish_failed": 0, "skipped": 0, "skipped_idle": 1}
+
+    gate_token = capture_maintenance_gate_token()
     celery_task_id = str(getattr(getattr(self, "request", None), "id", None) or "beat-reconcile")
     set_job_context(request_id=f"beat-{celery_task_id}", task_id=celery_task_id)
     started = time.monotonic()
     db = SessionLocal()
     try:
+        outbox_summary = dispatch_pending_outbox_events(
+            db,
+            publish_fn=lambda job, req_id: process_background_removal.apply_async(
+                args=[str(job.id)],
+                task_id=str(job.id),
+                headers={"request_id": req_id or f"outbox-{celery_task_id}"},
+            ),
+        )
         summary = reconcile_stale_queued_jobs(
             db,
             publish_fn=lambda job: process_background_removal.apply_async(
@@ -483,6 +562,9 @@ def reconcile_stale_queued_jobs_task(self) -> dict[str, int]:
                 headers={"request_id": f"reconcile-{celery_task_id}"},
             ),
         )
+        summary["outbox_dispatched"] = outbox_summary["dispatched"]
+        summary["outbox_failed"] = outbox_summary["failed"]
+        clear_maintenance_work_if_idle(db, expected_token=gate_token)
         duration_s = max(0.0, time.monotonic() - started)
         RECONCILIATION_DURATION_SECONDS.observe(duration_s)
         RECONCILIATION_RUNS_TOTAL.labels(outcome="success").inc()
@@ -517,11 +599,16 @@ def reconcile_stale_queued_jobs_task(self) -> dict[str, int]:
 @celery_app.task(bind=True, name="app.worker.tasks.cleanup_expired_guest_jobs_task")
 def cleanup_expired_guest_jobs_task(self) -> dict[str, int]:
     """Periodic maintenance task to delete expired guest jobs and files."""
+    if not should_run_maintenance_db_check():
+        return {"cleaned": 0, "skipped_idle": 1}
+
+    gate_token = capture_maintenance_gate_token()
     celery_task_id = str(getattr(getattr(self, "request", None), "id", None) or "beat-cleanup")
     set_job_context(request_id=f"beat-{celery_task_id}", task_id=celery_task_id)
     db = SessionLocal()
     try:
         cleaned = cleanup_expired_guest_jobs(db)
+        clear_maintenance_work_if_idle(db, expected_token=gate_token)
         logger.info(
             "Expired guest job cleanup completed",
             extra={"event": "expired_guest_jobs_cleaned", "cleaned_count": cleaned},
@@ -534,3 +621,39 @@ def cleanup_expired_guest_jobs_task(self) -> dict[str, int]:
     finally:
         clear_context()
         db.close()
+
+
+@celery_app.task(bind=True, name="app.worker.tasks.deliver_password_reset_email_task", max_retries=3)
+def deliver_password_reset_email_task(self, token_id: str, email: str, otp: str) -> dict[str, str]:
+    """Deliver a password-reset OTP email via Celery with bounded retries and token cleanup."""
+    from datetime import datetime, timezone
+    from uuid import UUID
+    from app.models.password_reset_token import PasswordResetToken
+    from app.services.password_reset_service import (
+        PasswordResetEmailDeliveryError,
+        send_password_reset_email,
+    )
+
+    try:
+        send_password_reset_email(email, otp)
+        return {"status": "sent"}
+    except PasswordResetEmailDeliveryError as exc:
+        retries = int(getattr(getattr(self, "request", None), "retries", 0) or 0)
+        max_retries = int(getattr(self, "max_retries", 3) or 3)
+        if retries < max_retries:
+            countdown = min(30, 5 * (2**retries))
+            raise self.retry(exc=exc, countdown=countdown)
+
+        db = SessionLocal()
+        try:
+            token = db.get(PasswordResetToken, UUID(token_id))
+            if token is not None and token.consumed_at is None:
+                token.consumed_at = datetime.now(timezone.utc)
+                db.commit()
+        finally:
+            db.close()
+        logger.warning(
+            "Password reset email delivery failed after retries",
+            extra={"event": "password_reset_email_failed"},
+        )
+        return {"status": "failed"}
